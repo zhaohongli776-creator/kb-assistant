@@ -24,10 +24,10 @@ python -m uvicorn main:app --reload --port 8000
 跑测试：
 
 ```bash
-python -m pytest -q                             # 35 passed
+python -m pytest -q                             # 38 passed
 ```
 
-数据库连不上时，依赖真库的 9 条会自动 skip 成 `26 passed, 9 skipped`——看到 skip 先去把数据库起起来。
+数据库连不上时，依赖真库的 12 条会自动 skip 成 `26 passed, 12 skipped`——看到 skip 先去把数据库起起来。
 
 > Windows 上如果 PostgreSQL 是解压版、没注册成 Windows 服务，可以用 `scripts/pg.ps1 start|stop|status` 代管。已经在正常监听 5432 的环境（Windows 服务 / systemd / Docker / 云托管）跳过这一步。
 
@@ -58,21 +58,44 @@ python -m pytest -q                             # 35 passed
 
 仓库里不存任何凭据。`.env.example` 里的 `CHANGE_ME` 是占位符，照抄跑不通；真实口令只写在本地 `.env` 里，那个文件被 `.gitignore` 排除。忘了配就直接连库，会拿到一句明确的报错，而不是默默用某个默认口令连上去。
 
+## 报表
+
+三条查询，回答三个真问题：
+
+| 名字 | 回答什么 |
+|---|---|
+| `unsliced_documents` | 哪些文档还没切片——检索覆盖率的缺口清单 |
+| `by_extension` | 各类文件占多少空间——容量与解析器优先级 |
+| `daily_uploads` | 每天入库多少、状态怎么分布、累计到这天多少 |
+
+```bash
+python scripts/seed_demo.py           # 灌 20 条 seed-* 演示文档（可反复执行，先清旧数据）
+python reports.py                     # 跑全部三条
+python reports.py unsliced_documents   # 只跑一条
+python scripts/seed_demo.py --clear    # 清掉演示数据，不留痕
+```
+
+SQL 全文在 [sql/reports.sql](sql/reports.sql)，用 psql / DBeaver 打开就能跑；`reports.py` 只负责读文件、跑、打印成表。改查询改那个文件，别在 Python 里拼字符串——测试守的也是那个文件。
+
 ## 项目结构
 
 ```
-db.py            数据库连接、建表 DDL、.env 读取
-repo.py          仓库层接口 + 两个实现：PgRepo（生产）/ InMemoryRepo（测试）
-models.py        Pydantic 请求与响应模型，422 就长在这里
-main.py          全部 HTTP 路由与上传落盘逻辑
-scripts/pg.ps1   Windows 解压版 PostgreSQL 启停
-tests/           接口、上传落盘、仓库层、真库约束
+db.py                  数据库连接、建表 DDL、.env 读取
+repo.py                仓库层接口 + 两个实现：PgRepo（生产）/ InMemoryRepo（测试）
+models.py              Pydantic 请求与响应模型，422 就长在这里
+main.py                全部 HTTP 路由与上传落盘逻辑
+reports.py             报表查询的装载与终端排版（SQL 不在代码里）
+sql/reports.sql        三条报表查询正文，任何 SQL 客户端都能直接打开跑
+scripts/pg.ps1         Windows 解压版 PostgreSQL 启停
+scripts/seed_demo.py   给报表造 20 条演示数据，随时可清
+tests/                 接口、上传落盘、仓库层、真库约束、报表查询
 ```
 
 ## 已知限制
 
 - 不解析文档内容，只信扩展名；改过扩展名的可执行文件会照收
 - `chunks` 表结构已经建好（外键级联、切片序号唯一），但还没有代码往里写切片
+- 报表查询是写死的三条，不吃参数：要按日期区间或租户过滤，得改 `sql/reports.sql`
 - 没有鉴权、没有分页游标、没有软删除
 - 每请求开一条连接、用完就关，没有连接池
 - 单机单目录存储，没有对象存储；进程被强杀会留下 `.part` 临时文件

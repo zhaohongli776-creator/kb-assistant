@@ -51,6 +51,20 @@ W4 接 pgvector 时只加一列，不动结构：
 -- alter table chunks add column if not exists embedding vector(1536);
 ```
 
+## 报表查询的三个要点（sql/reports.sql）
+
+三条查询：`unsliced_documents`（哪些文档还没切片）、`by_extension`（按扩展名汇总占用）、`daily_uploads`（每天入库量与状态分布）。SQL 全文在 `sql/reports.sql`，`reports.py` 只负责装载、跑、排版——测试守的也是那个文件本身。
+
+**1）`having count(c.id) = 0`，不能写 `count(*)`。** 左连接之后，没有切片的那批文档也各占一行（右表列全是 null），`count(*)` 数的是行数，结果恒为 1，条件永远不成立，Q1 会恒为空表。`count(c.id)` 不数 null，才算得出 0。这是 left join 计数最经典的坑，测试里专门有一条守着它。
+
+**2）`split_part(filename, '.', -1)` 对没有点号的文件名返回整个文件名。** `split_part('README', '.', -1)` 是 `'README'` 而不是空串，直接拿来当扩展名会凭空多出一个叫 `README` 的"扩展名"。得先用 `position('.' in filename) > 0` 判断，没有点号的归到 `(无扩展名)`。`a.tar.gz` 取最后一段 = `gz`，这是刻意的（真实格式在最后）。
+
+**3）聚合再窗口，分两层写。** 一层的 `sum(count(*)) over (order by date_trunc('day', uploaded_at))` 也能跑（窗口在分组之后求值），但窗口里的 `order by` 表达式必须与外层 `group by` 的表达式逐字一致——差一个 `::date` cast 就报 `must appear in the GROUP BY clause`。写成 `with daily as (按天聚合) select …, sum(uploads) over (order by day)` 两层既好读也踩不到。状态分桶用 `count(*) filter (where status = …)`，比 `sum(case when … then 1 else 0 end)` 清楚，也不会漏写 `else 0` 让 null 传染。
+
+**自证（2026-12-03 实测）**：灌 20 条 `seed-*` 文档 → Q1 返回 20 条 seed 行；给其中 3 条各插 2 片 → Q1 返回 17 条。这一步比"看着像对"值钱：它证明 `having` 真在按文档计数，而不是恰好把整表吐了出来。
+
+演示数据：`python scripts/seed_demo.py` 灌 20 条、`--slice 3` 顺手给前 3 条切片、`--clear` 清空。文件名全部以 `seed-` 开头，随时一把清掉，不碰自己的演示记录（`0-demo.txt`）。
+
 ## 测试
 
 唯一入口是 `python -m pytest`。别用 `python tests/test_repo.py` 直接跑测试文件——那完全不经过 pytest，`sys.path[0]` 变成 `tests\`，`from repo import ...` 必然 `ModuleNotFoundError`。
@@ -58,8 +72,8 @@ W4 接 pgvector 时只加一列，不动结构：
 仓库根的 `conftest.py` 与 `pyproject.toml` 里的 `pythonpath = ["."]` 负责把仓库根塞进 `sys.path`，两者互补（老版本 pytest 不认 `pythonpath`，靠 conftest 兜底）。从任何工作目录跑都该全绿。
 
 ```
-35 passed                      数据库在跑
-26 passed, 9 skipped           数据库不可达，真库那 9 条自动 skip（test_pg_repo 4 + test_chunks 5）
+38 passed                       数据库在跑
+26 passed, 12 skipped          数据库不可达，真库那 12 条自动 skip（test_pg_repo 4 + test_chunks 5 + test_reports 3）
 ```
 
 看到 skip 不是通过，先把数据库起起来。这条踩过两次：PostgreSQL 挂了几天没人发现，`pytest` 一直报绿，实际真库约束一条都没验。
