@@ -58,6 +58,21 @@ create table if not exists documents (
 create index if not exists documents_uploaded_at_idx on documents (uploaded_at desc);
 -- 2026-11-23 加：上传端点落盘后记真实文件名。老库走 alter，重复执行无害。
 alter table documents add column if not exists stored_path text;
+
+-- 2026-12-02 加（W2）：切片表。W3 才开始写入，这里先把结构定下来。
+-- 表名沿用 documents 而不是改叫 files：它装的就是"上传的文件"，改名只换措辞，
+-- 却要牵动 repo.py 的 SQL、真库测试的断言、DDL 迁移与 README，不划算。
+create table if not exists chunks (
+    id            bigserial primary key,
+    document_id   bigint      not null references documents(id) on delete cascade,
+    chunk_index   int         not null check (chunk_index >= 0),
+    content       text        not null,
+    char_count    int         not null check (char_count >= 0),
+    page_no       int,
+    created_at    timestamptz not null default now(),
+    constraint chunks_doc_order_uniq unique (document_id, chunk_index)
+);
+create index if not exists chunks_document_id_idx on chunks (document_id);
 """
 
 
