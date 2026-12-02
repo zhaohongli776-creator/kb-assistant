@@ -19,6 +19,38 @@ NTFS 大小写不敏感，`A.txt` 和 `a.txt` 落盘会互相覆盖；而 Postgr
 
 所以磁盘名固定是 `{uuid}_{原始文件名}`，撞名交给 uuid 解决，原始文件名只活在库里。`stored_path` 存的是裸文件名而不是完整路径，这样存储根目录以后能搬家，数据不用改。
 
+## 表名沿用 documents，没改叫 files
+
+16 周计划里写的是「files / chunks 表设计」。真正动手时那张表已经叫 `documents` 并跑了全套测试，改名要牵动 `repo.py` 的 SQL 字符串、`tests/test_pg_repo.py` 的断言、DDL 迁移、README 与 NOTES 里所有引用——换来的只是措辞和计划书一致，功能零变化。
+
+所以保留 `documents`，只新增 `chunks`。计划书里的 `files` 指的就是这张表，术语不一样，实体是同一个。
+
+## chunks 表的三个设计点
+
+```sql
+create table chunks (
+    id            bigserial primary key,
+    document_id   bigint not null references documents(id) on delete cascade,
+    chunk_index   int    not null check (chunk_index >= 0),
+    content       text   not null,
+    char_count    int    not null check (char_count >= 0),
+    page_no       int,
+    created_at    timestamptz not null default now(),
+    constraint chunks_doc_order_uniq unique (document_id, chunk_index)
+);
+```
+
+1. **`on delete cascade`** —— 删文档时切片跟着走。没有它，`DELETE /documents/{id}` 只删了文件和主表行，切片变成查不到主人的孤儿；有了它，也不用在应用层手写 `delete from chunks`。
+2. **`unique (document_id, chunk_index)`** —— 同一份文档切第二遍会撞键，逼着 W3 写「先删后插」而不是无脑追加。重复切片是 RAG 最常见的脏数据来源：库里有两套切片，检索时同一段话被命中两次，答案就开始复读。
+3. **`page_no` 可空** —— PDF 有页码，docx/txt 没有。留空比塞 0 好：`where page_no is not null` 就能分辨「没有页码」和「第 0 页」。
+
+W4 接 pgvector 时只加一列，不动结构：
+
+```sql
+-- create extension vector;
+-- alter table chunks add column if not exists embedding vector(1536);
+```
+
 ## 测试
 
 唯一入口是 `python -m pytest`。别用 `python tests/test_repo.py` 直接跑测试文件——那完全不经过 pytest，`sys.path[0]` 变成 `tests\`，`from repo import ...` 必然 `ModuleNotFoundError`。
@@ -26,11 +58,11 @@ NTFS 大小写不敏感，`A.txt` 和 `a.txt` 落盘会互相覆盖；而 Postgr
 仓库根的 `conftest.py` 与 `pyproject.toml` 里的 `pythonpath = ["."]` 负责把仓库根塞进 `sys.path`，两者互补（老版本 pytest 不认 `pythonpath`，靠 conftest 兜底）。从任何工作目录跑都该全绿。
 
 ```
-30 passed                      数据库在跑
-26 passed, 4 skipped           数据库不可达，真库那 4 条自动 skip
+35 passed                      数据库在跑
+26 passed, 9 skipped           数据库不可达，真库那 9 条自动 skip（test_pg_repo 4 + test_chunks 5）
 ```
 
-看到 skip 不是通过，先把数据库起起来。
+看到 skip 不是通过，先把数据库起起来。这条踩过两次：PostgreSQL 挂了几天没人发现，`pytest` 一直报绿，实际真库约束一条都没验。
 
 ## Windows 环境的两个坑
 
@@ -55,6 +87,8 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 4. **写给 `powershell.exe`（5.1）执行的 `.ps1` 必须存成 UTF-8 with BOM。** 没有 BOM 时它按 GBK 读，中文注释会被撕成乱码并报语法错（`Unexpected token 'data'`）。注意用编辑器改完这个文件要确认 BOM 还在。
 
 5. **`Start-Process -Wait` 会连子孙进程一起等。** postmaster 不会退出，于是命令永远挂住。要启动数据库用 `-PassThru` 不等待，或交给计划任务。
+
+5b. **别在会被取消的后台任务里启数据库。** `pg_ctl start` 拉起的 postmaster 是那个 shell 的子进程，任务的进程树一被回收（取消、超时、终端关闭），数据库跟着一起被杀——表还在，5432 却没人监听，报错看着像"密码错了"或 `ConnectionTimeout`。2026-12-02 亲手试过一次：库起好之后取消启动用的后台任务，两个补丁测试立刻变成超时。**启库要么走计划任务，要么用一个不会被取消的独立进程，起完不要再去碰它的父进程。**
 
 6. **解压版 PostgreSQL 不注册 Windows 服务。** 重启电脑后 5432 没人监听，`/health` 报 `db: down`。本机用计划任务（登录时触发）+ 启动文件夹里的一个 `.cmd` 兜底；具体名字因人而异，不写进仓库。
 

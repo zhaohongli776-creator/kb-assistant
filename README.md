@@ -24,10 +24,10 @@ python -m uvicorn main:app --reload --port 8000
 跑测试：
 
 ```bash
-python -m pytest -q                             # 30 passed
+python -m pytest -q                             # 35 passed
 ```
 
-数据库连不上时，依赖真库的 4 条会自动 skip 成 `26 passed, 4 skipped`——看到 skip 先去把数据库起起来。
+数据库连不上时，依赖真库的 9 条会自动 skip 成 `26 passed, 9 skipped`——看到 skip 先去把数据库起起来。
 
 > Windows 上如果 PostgreSQL 是解压版、没注册成 Windows 服务，可以用 `scripts/pg.ps1 start|stop|status` 代管。已经在正常监听 5432 的环境（Windows 服务 / systemd / Docker / 云托管）跳过这一步。
 
@@ -72,6 +72,7 @@ tests/           接口、上传落盘、仓库层、真库约束
 ## 已知限制
 
 - 不解析文档内容，只信扩展名；改过扩展名的可执行文件会照收
+- `chunks` 表结构已经建好（外键级联、切片序号唯一），但还没有代码往里写切片
 - 没有鉴权、没有分页游标、没有软删除
 - 每请求开一条连接、用完就关，没有连接池
 - 单机单目录存储，没有对象存储；进程被强杀会留下 `.part` 临时文件
