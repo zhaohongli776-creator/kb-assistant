@@ -65,6 +65,31 @@ W4 接 pgvector 时只加一列，不动结构：
 
 演示数据：`python scripts/seed_demo.py` 灌 20 条、`--slice 3` 顺手给前 3 条切片、`--clear` 清空。文件名全部以 `seed-` 开头，随时一把清掉，不碰自己的演示记录（`0-demo.txt`）。
 
+## 应用层查询：同一批聚合的第二个入口（repo.py）
+
+`sql/reports.sql` 那三条是**运维视角**：脱离 Python、psql 打开就能跑，看的是"库整体什么样"。切片层还有一组查询长在 `repo.py` 里，因为接口要用它们，而接口需要参数（`limit`、某个 `document_id`），SQL 文件里没法参数化：
+
+| 方法 | 回答什么 | 与 reports.sql 的关系 |
+|---|---|---|
+| `document_stats(limit)` | 每份文档几片、共多少字 | `unsliced_documents` 是它的子集（筛 `chunk_count = 0`），但它也给出已切片文档的量 |
+| `first_chunk_previews(limit)` | 每份文档的首片 80 字预览 | 报表里没有；列表页"这篇讲什么"要用 |
+| `chunk_size_histogram(document_id=None)` | 切片长度四档分布 | 报表里没有；W3 切片策略的体检指标 |
+
+两点值得记：
+
+1. **`document_stats` 必须 left join。** `inner join` 会把还没切片的文档整行吞掉，恰好把"漏切"这个最该被看见的问题藏起来。这和 `unsliced_documents` 的坑是同一个，两处都用 `count(c.id)` 而不是 `count(*)`。
+2. **长度看分布，不看平均。** 平均 600 字既可能是"每片 600"，也可能是"一半 100 一半 1100"；后者检索召回会明显走样，而这个差别只有分档能看出来。分档边界（200 / 500 / 1000）写死在 `chunk_size_histogram` 的 case 里，测试按 199 / 200 两点钉住边界。
+
+口径一致性由两组测试各守一边：`tests/test_reports.py` 守 `unsliced_documents` 返回 0 片的文档，`tests/test_chunks_query.py` 守 `document_stats` 里同一份文档的 `chunk_count = 0`。两边算的必须是同一件事，否则报表说"还差 17 份"，接口说"还差 20 份"。
+
+看数据不用起服务：
+
+```bash
+python scripts/peek.py            # 三个查询直接打成中文表
+python scripts/peek.py --seed     # 造一份三片的 demo-chunks.txt（可反复跑，先删旧）
+python scripts/peek.py --clean    # 删掉它
+```
+
 ## 测试
 
 唯一入口是 `python -m pytest`。别用 `python tests/test_repo.py` 直接跑测试文件——那完全不经过 pytest，`sys.path[0]` 变成 `tests\`，`from repo import ...` 必然 `ModuleNotFoundError`。
@@ -72,8 +97,8 @@ W4 接 pgvector 时只加一列，不动结构：
 仓库根的 `conftest.py` 与 `pyproject.toml` 里的 `pythonpath = ["."]` 负责把仓库根塞进 `sys.path`，两者互补（老版本 pytest 不认 `pythonpath`，靠 conftest 兜底）。从任何工作目录跑都该全绿。
 
 ```
-38 passed                       数据库在跑
-26 passed, 12 skipped          数据库不可达，真库那 12 条自动 skip（test_pg_repo 4 + test_chunks 5 + test_reports 3）
+43 passed                       数据库在跑
+26 passed, 17 skipped          数据库不可达，真库那 17 条自动 skip（test_pg_repo 4 + test_chunks 5 + test_reports 3 + test_chunks_query 5）
 ```
 
 看到 skip 不是通过，先把数据库起起来。这条踩过两次：PostgreSQL 挂了几天没人发现，`pytest` 一直报绿，实际真库约束一条都没验。

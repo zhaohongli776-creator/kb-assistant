@@ -75,6 +75,8 @@ python reports.py unsliced_documents   # 只跑一条
 python scripts/seed_demo.py --clear    # 清掉演示数据，不留痕
 ```
 
+切片层还有一组带参数的查询（`document_stats`、`first_chunk_previews`、`chunk_size_histogram`）长在 `repo.py` 里供接口调用，终端里看结果用 `python scripts/peek.py`；`--seed` 造一份三片演示文档，`--clean` 删掉。
+
 SQL 全文在 [sql/reports.sql](sql/reports.sql)，用 psql / DBeaver 打开就能跑；`reports.py` 只负责读文件、跑、打印成表。改查询改那个文件，别在 Python 里拼字符串——测试守的也是那个文件。
 
 ## 项目结构
@@ -88,7 +90,8 @@ reports.py             报表查询的装载与终端排版（SQL 不在代码�
 sql/reports.sql        三条报表查询正文，任何 SQL 客户端都能直接打开跑
 scripts/pg.ps1         Windows 解压版 PostgreSQL 启停
 scripts/seed_demo.py   给报表造 20 条演示数据，随时可清
-tests/                 接口、上传落盘、仓库层、真库约束、报表查询
+scripts/peek.py        切片层三个带参数查询的终端视图，附 demo 数据开关
+tests/                 接口、上传落盘、仓库层、真库约束、报表查询、切片聚合
 ```
 
 ## 已知限制
