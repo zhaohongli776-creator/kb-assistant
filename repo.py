@@ -134,3 +134,89 @@ class PgRepo:
     def delete(self, doc_id: int) -> bool:
         r = self._run("delete from documents where id = %s returning id", (doc_id,), fetch="one")
         return r is not None
+
+    # ---- W2/D4：切片聚合查询（只读，不进 InMemoryRepo：内存实现没有切片概念）----
+    #
+    # 三个查询都是在回答"切片层到底长什么样"，它们是 W3 切片器和 W4 检索的前置眼睛：
+    # 没有它们，切片策略改一次就只能靠肉眼翻数据。
+
+    def document_stats(self, limit: int = 50) -> list[dict]:
+        """每份文档的切片数与字符总量。
+
+        LEFT JOIN 是刻意的：`inner join` 会把还没切片的文档整行吞掉，
+        于是"哪些文档漏切了"这个最该被看见的问题恰好看不见。
+        """
+        rows = self._run(
+            """
+            select d.id, d.filename,
+                   count(c.id)                as chunk_count,
+                   coalesce(sum(c.char_count), 0) as total_chars
+            from documents d
+            left join chunks c on c.document_id = d.id
+            group by d.id, d.filename
+            order by chunk_count desc, d.id desc
+            limit %s
+            """,
+            (limit,),
+            fetch="all",
+        )
+        return [
+            {"id": r[0], "filename": r[1], "chunk_count": int(r[2]), "total_chars": int(r[3])}
+            for r in rows or []
+        ]
+
+    def first_chunk_previews(self, limit: int = 20) -> list[dict]:
+        """每份文档的首片预览，用于列表页"这段文档讲什么"。
+
+        distinct on 取每组第一行：按 (document_id, chunk_index) 排序，
+        拿到的一定是 chunk_index 最小的那片，不是随机一片。
+        """
+        rows = self._run(
+            """
+            select distinct on (c.document_id)
+                   c.document_id, d.filename, c.chunk_index,
+                   left(c.content, 80) as preview, c.char_count
+            from chunks c
+            join documents d on d.id = c.document_id
+            order by c.document_id, c.chunk_index
+            limit %s
+            """,
+            (limit,),
+            fetch="all",
+        )
+        return [
+            {
+                "document_id": r[0],
+                "filename": r[1],
+                "chunk_index": r[2],
+                "preview": r[3],
+                "char_count": r[4],
+            }
+            for r in rows or []
+        ]
+
+    def chunk_size_histogram(self, document_id: int | None = None) -> list[dict]:
+        """切片长度分布，按四档分类计数。
+
+        分档而不是求平均：平均 600 字可以是"每片 600"，也可以是"一半 100 一半 1100"，
+        后者会让检索的召回质量完全走样，而这个差别只有分布能看出来。
+        """
+        rows = self._run(
+            """
+            select case
+                     when char_count <  200 then '<200'
+                     when char_count <  500 then '200-500'
+                     when char_count < 1000 then '500-1000'
+                     else '>1000'
+                   end as bucket,
+                   count(*) as chunks,
+                   coalesce(sum(char_count), 0) as chars
+            from chunks
+            where (%s::bigint is null or document_id = %s)
+            group by 1
+            order by min(char_count)
+            """,
+            (document_id, document_id),
+            fetch="all",
+        )
+        return [{"bucket": r[0], "chunks": int(r[1]), "chars": int(r[2])} for r in rows or []]
