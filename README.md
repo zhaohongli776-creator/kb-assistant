@@ -19,6 +19,8 @@ python db.py                                    # 建表，幂等，可反复执
 python -m uvicorn main:app --reload --port 8000
 ```
 
+Windows 上更省事：双击 `D:\kb-assistant\serve.cmd`（或从任何目录调用它的绝对路径）。它自己 `cd` 到仓库根、先查 8000 是否被占、再用前台窗口跑 uvicorn，关窗口即停。**别用后台隐藏进程起服务**——父会话一结束它就跟着没了，浏览器只会回 `ERR_CONNECTION_REFUSED`，看着像端口写错。
+
 打开 <http://127.0.0.1:8000/docs>，Swagger 里可以直接选文件试上传，不用写客户端。
 
 > `/docs` 的 Swagger UI 是**自托管**的：4 个静态文件在 `static/swagger/`（swagger-ui-dist 5.17.14），页面不引用任何外网资源。FastAPI 默认从 `cdn.jsdelivr.net` 拉，那个域名在部分网络下完全不通，症状是 `/docs` 返回 200 但页面空白、看不到任何端点——不是路由没注册。离线或内网环境也能直接开。换版本就是替换这 4 个文件。
