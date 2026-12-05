@@ -24,10 +24,13 @@ python -m uvicorn main:app --reload --port 8000
 跑测试：
 
 ```bash
-python -m pytest -q                             # 52 passed
+python scripts/check.py                          # 推荐：从任何目录跑都对，先报数据库状态
+cd D:\kb-assistant && python -m pytest -q        # 52 passed
 ```
 
 数据库连不上时，依赖真库的 17 条会自动 skip 成 `35 passed, 17 skipped`——看到 skip 先去把数据库起起来。
+
+`pytest` 的 rootdir 是**当前目录**。在 `D:\` 之类的上级目录直接敲 `python -m pytest -q`，pytest 会从盘根递归收集别的项目，撞上无关脚本就抛 `INTERNALERROR`，看起来像本项目坏了。要么在仓库根跑，要么用 `scripts/check.py`。
 
 > Windows 上如果 PostgreSQL 是解压版、没注册成 Windows 服务，可以用 `scripts/pg.ps1 start|stop|status` 代管。已经在正常监听 5432 的环境（Windows 服务 / systemd / Docker / 云托管）跳过这一步。
 

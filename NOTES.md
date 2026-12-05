@@ -169,6 +169,9 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 
 9. **`/docs` 里那个 `Execute` 在卡片最底部，`Cancel` 在最顶部。** 演示和录屏时两次都死在这儿——展开接口卡片后眼睛往上看容易点到 `Cancel`/`Reset`，真正的蓝色提交条在最下面。
 
+10. **`python -m pytest -q` 的 rootdir 取当前目录，不是仓库根。** 2026-12-05 在 `D:\` 里跑了一次：pytest 从盘根开始递归收集，`D:\ppt-master\...\ppt_to_md.py` 被 import；那个脚本自己把 pgAdmin 附带的 Python 库塞进 `sys.path`，于是 `PIL` 解析到 `D:\postgresql\pgsql\1\pgAdmin 4\python\Lib\site-packages\PIL`——那份缺 `_imaging` 扩展，`ImportError` 在 collection 阶段把 `SystemExit` 抛穿，收场是 `INTERNALERROR` + `22 errors`，看着像本项目崩了，其实本项目一行代码都没跑到。
+    `pyproject.toml` 里的 `testpaths = ["tests"]` 只对 rootdir 生效，cwd 一变它就管不着；补 `-c pyproject.toml --rootdir ...` 但**不给目标路径**同样没用，收集起点仍然是 cwd（实测仍炸）。两条可靠跑法：cwd 必须是 `D:\kb-assistant`；或在任何目录跑 `python scripts/check.py`，它自己切到仓库根并先报数据库状态。
+
 ## M1 收工验证记录
 
 一次性验收，留着备查：
