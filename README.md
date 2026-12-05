@@ -21,6 +21,8 @@ python -m uvicorn main:app --reload --port 8000
 
 打开 <http://127.0.0.1:8000/docs>，Swagger 里可以直接选文件试上传，不用写客户端。
 
+> `/docs` 的 Swagger UI 是**自托管**的：4 个静态文件在 `static/swagger/`（swagger-ui-dist 5.17.14），页面不引用任何外网资源。FastAPI 默认从 `cdn.jsdelivr.net` 拉，那个域名在部分网络下完全不通，症状是 `/docs` 返回 200 但页面空白、看不到任何端点——不是路由没注册。离线或内网环境也能直接开。换版本就是替换这 4 个文件。
+
 跑测试：
 
 ```bash
@@ -114,6 +116,7 @@ sql/reports.sql        三条报表查询正文，任何 SQL 客户端都能直�
 scripts/pg.ps1         Windows 解压版 PostgreSQL 启停
 scripts/seed_demo.py   给报表造 20 条演示数据，随时可清
 scripts/peek.py        切片层三个带参数查询的终端视图，附 demo 数据开关
+static/swagger/        Swagger UI 静态资源，/docs 自托管用，不依赖外网
 tests/                 接口、上传落盘、仓库层、真库约束、报表查询、切片聚合
 ```
 

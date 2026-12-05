@@ -174,6 +174,16 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 
     同一个坑的第三个版本：在 `C:\Users\<用户>` 里跑 `python -m pytest -q` 会直接把解释器打崩（`Current thread's C stack trace` + `SystemExit`），因为主目录下 pytest 会去翻 `AppData`、缓存目录和一堆无关文件。所以"谁都能跑"的那条路不能是 `python -m pytest`，只能是包一层：仓库根的 `test.cmd`（`cd /d "%~dp0"` 后跑 pytest），双击或从任何目录用绝对路径调用都行。
 
+11. **`/docs` 白屏不等于"接口没注册"，FastAPI 默认把 Swagger UI 放在 jsdelivr CDN 上。** 2026-12-05 演示前发现 `/docs` 只有一个空页面，第一反应是路由写错了。真相：`GET /docs` 返回 200、HTML 壳完整，但页面里唯一的 `<script src>` 指向 `https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js`，而这个域名在本机网络上**一个字节都下不来**——DNS 能解析（`104.16.180.112`，Cloudflare），TCP/TLS 直接失败：css、bundle、standalone-preset 三个资源实测全是 `000` + `0B`，0.3–0.7 秒就放弃。bundle 没加载 → `#swagger-ui` 永远是空的 → 看着像没有端点。
+
+    判据一行就够：`curl.exe -s -o NUL -m 12 -w "%{http_code}" https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js`，回 `000` 就是它。
+
+    修法（已落地）：把 swagger-ui 搬进仓库自托管。`registry.npmmirror.com` 可达（2.96 MB，4.8 秒），下 `swagger-ui-dist-5.17.14.tgz`，抽出 `swagger-ui-bundle.js` / `swagger-ui.css` / `swagger-ui-standalone-preset.js` / `favicon-32x32.png` 放进 `static/swagger/`（合计 1.75 MB，进仓库，换来 clone 即离线可用），然后 `FastAPI(docs_url=None)` + `app.mount("/static/swagger", StaticFiles(...))` + 自己渲染 `/docs`。
+
+    顺手挖出第二个坑：FastAPI 的 `get_swagger_ui_html` 模板**只引一个 bundle.js**，脚本里却写 `SwaggerUIBundle.SwaggerUIStandalonePreset`。那个符号由 `swagger-ui-standalone-preset.js` 单独暴露——数过，5.17.14 的 bundle 里命中 **0** 次，preset 文件里 **2** 次。所以自托管时不能照抄模板，要照官方 `index.html` 引两个 `<script>`，并且对 preset 做存在性判断（`typeof preset === "function"` 才 push 进 presets），缺了也照常渲染。
+
+    验收到位才算修完：`msedge.exe --headless=new --window-size=1500,1700 --virtual-time-budget=9000 --screenshot=...` 截图，画面里能看到 `default` 分组下 6 个端点、`POST /documents` 就在第二行。截图留在 `D:\kb-assistant-demos\2026-12-05-docs-selfhosted.png`。
+
 ## M1 收工验证记录
 
 一次性验收，留着备查：

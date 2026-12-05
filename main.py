@@ -19,16 +19,74 @@ from __future__ import annotations
 import os
 from contextlib import closing
 from pathlib import Path, PurePosixPath
+from string import Template
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, File, UploadFile, status
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 
 import errors
 from models import DocumentIn, DocumentOut, HealthOut
 from repo import DocRepo, DuplicateFilename, InMemoryRepo, PgRepo
 
-app = FastAPI(title="KB Assistant · M1", version="0.1.0")
+# docs_url=None：接管 /docs 自己渲染（见下方 swagger_ui）。
+app = FastAPI(title="KB Assistant · M1", version="0.1.0", docs_url=None, redoc_url=None)
 errors.install(app)  # 一种错误体：{"error": <稳定标识>, "detail": <人话>}
+
+# /docs 自托管。FastAPI 默认从 cdn.jsdelivr.net 拉 swagger-ui，这个域名在本地网络上
+# 完全不通（TCP 连不上，不是慢）：HTML 壳照常返回，但 swagger-ui-bundle.js 加载失败，
+# 页面就只剩一个空 div —— 看起来像"接口没注册"，其实是前端资源一个字节都没下来。
+# 三个文件放进 static/swagger/（swagger-ui-dist 5.17.14），/docs 从此不依赖外网。
+STATIC_DIR = Path(__file__).parent / "static" / "swagger"
+app.mount("/static/swagger", StaticFiles(directory=STATIC_DIR), name="swagger-ui")
+
+
+# 页面自己拼。FastAPI 的模板只引一个 swagger-ui-bundle.js，脚本里却写
+# SwaggerUIBundle.SwaggerUIStandalonePreset —— 那个符号由 swagger-ui-standalone-preset.js
+# 单独暴露，5.x 的 bundle 里没有（数过：bundle 命中 0 次，preset 文件命中 2 次）。
+# 照官方 index.html 引两个脚本，并对 preset 做存在性判断，缺了也照常渲染。
+_SWAGGER_HTML = Template(
+    """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="/static/swagger/swagger-ui.css">
+<link rel="shortcut icon" href="/static/swagger/favicon-32x32.png">
+<title>$title</title>
+</head>
+<body>
+<div id="swagger-ui"></div>
+<script src="/static/swagger/swagger-ui-bundle.js"></script>
+<script src="/static/swagger/swagger-ui-standalone-preset.js"></script>
+<script>
+  const preset = window.SwaggerUIStandalonePreset;
+  const presets = [SwaggerUIBundle.presets.apis];
+  if (typeof preset === "function") { presets.push(preset); }
+  SwaggerUIBundle({
+    url: "$openapi_url",
+    dom_id: "#swagger-ui",
+    deepLinking: true,
+    showExtensions: true,
+    showCommonExtensions: true,
+    presets: presets,
+  });
+</script>
+</body>
+</html>
+"""
+)
+
+
+@app.get("/docs", include_in_schema=False)
+def swagger_ui() -> HTMLResponse:
+    return HTMLResponse(
+        _SWAGGER_HTML.substitute(
+            title=f"{app.title} · API",
+            openapi_url=app.openapi_url or "/openapi.json",
+        )
+    )
 
 # 上传约束：与 models.DocumentIn 的校验保持一致，这里是拿文件时再挡一次。
 ALLOWED_EXT = (".pdf", ".docx", ".txt", ".md")
