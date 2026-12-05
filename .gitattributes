@@ -11,3 +11,6 @@
 
 # PowerShell 脚本在 Windows 上执行，保留 CRLF 更稳
 *.ps1 text eol=crlf
+
+# 批处理同理：cmd.exe 对 LF 容错但别赌，一律 CRLF
+*.cmd text eol=crlf
