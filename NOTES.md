@@ -90,6 +90,38 @@ python scripts/peek.py --seed     # 造一份三片的 demo-chunks.txt（可反�
 python scripts/peek.py --clean    # 删掉它
 ```
 
+## 错误体只留一种形状（errors.py）
+
+改造前同一个 API 吐三种错误体，客户端要写三套判断：
+
+| 来源 | 原来返回 |
+|---|---|
+| 路由里 `raise HTTPException(409, "文件名已存在")` | `{"detail": "文件名已存在"}` |
+| Pydantic 校验失败 | `{"detail": [{"loc": [...], "msg": ...}]}` |
+| 框架自己的 404（路由不存在） | `{"detail": "Not Found"}` |
+
+现在统一成 `{"error": <稳定标识>, "detail": <人话>}`：
+
+| 场景 | status | error |
+|---|---|---|
+| 文档不存在 / 未知路径 | 404 | `not_found` / `http_404` |
+| 文件名已存在 | 409 | `conflict` |
+| `limit` 越界 | 400 | `invalid_limit` |
+| 请求体字段不合法 | 422 | `validation_error`（detail 仍是逐字段列表） |
+| 扩展名不在白名单 | 422 | `unsupported_extension` |
+| 空文件 | 422 | `empty_file` |
+| 超过 50MB | 413 | `payload_too_large` |
+| 未捕获异常 | 500 | `internal_error` |
+
+四个设计点：
+
+1. **业务 422 与校验 422 分开取码。** `validation_error` 的 detail 是列表（前端能定位字段），`unsupported_extension` 的 detail 是句子（人话）。都叫 422，但形状不同，前端靠 `error` 分流，不靠猜 detail 类型。
+2. **4xx 不写 error 级日志。** 客户端发错请求不是服务出事；给客户端错误都打 error 日志，真故障会被刷掉。只有 `status >= 500` 才进 `log.error`。
+3. **兜底 500 不回堆栈。** 堆栈进日志，响应只给"服务器内部错误，详情见服务日志"。把 traceback 回给客户端等于免费公开内部结构（路径、表名、连接串片段）。测试里专门断言响应文本不含 `postgresql`/`secret`。
+4. **`jsonable_encoder` 包围着 `RequestValidationError.errors()`。** 现在没有自定义 validator，`errors()` 本来就可序列化；但哪天加一个抛 `ValueError` 的 validator，`ctx` 里会塞进异常对象，直接进 `JSONResponse` 会在序列化阶段炸——那时炸的是错误处理器本身，现象是"报错的时候报错"，最难查。现在就包上。
+
+改造成本比想象低：`main.py` 里把 8 处 `HTTPException(...)` 换成 `errors.NotFound/Conflict/...`，一行 `errors.install(app)`，全部测试只断言状态码，所以一条都没改。
+
 ## 测试
 
 唯一入口是 `python -m pytest`。别用 `python tests/test_repo.py` 直接跑测试文件——那完全不经过 pytest，`sys.path[0]` 变成 `tests\`，`from repo import ...` 必然 `ModuleNotFoundError`。
@@ -97,8 +129,8 @@ python scripts/peek.py --clean    # 删掉它
 仓库根的 `conftest.py` 与 `pyproject.toml` 里的 `pythonpath = ["."]` 负责把仓库根塞进 `sys.path`，两者互补（老版本 pytest 不认 `pythonpath`，靠 conftest 兜底）。从任何工作目录跑都该全绿。
 
 ```
-43 passed                       数据库在跑
-26 passed, 17 skipped          数据库不可达，真库那 17 条自动 skip（test_pg_repo 4 + test_chunks 5 + test_reports 3 + test_chunks_query 5）
+52 passed                       数据库在跑
+35 passed, 17 skipped          数据库不可达，真库那 17 条自动 skip（test_pg_repo 4 + test_chunks 5 + test_reports 3 + test_chunks_query 5）
 ```
 
 看到 skip 不是通过，先把数据库起起来。这条踩过两次：PostgreSQL 挂了几天没人发现，`pytest` 一直报绿，实际真库约束一条都没验。

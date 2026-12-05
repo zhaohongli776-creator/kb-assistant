@@ -24,10 +24,10 @@ python -m uvicorn main:app --reload --port 8000
 跑测试：
 
 ```bash
-python -m pytest -q                             # 38 passed
+python -m pytest -q                             # 52 passed
 ```
 
-数据库连不上时，依赖真库的 12 条会自动 skip 成 `26 passed, 12 skipped`——看到 skip 先去把数据库起起来。
+数据库连不上时，依赖真库的 17 条会自动 skip 成 `35 passed, 17 skipped`——看到 skip 先去把数据库起起来。
 
 > Windows 上如果 PostgreSQL 是解压版、没注册成 Windows 服务，可以用 `scripts/pg.ps1 start|stop|status` 代管。已经在正常监听 5432 的环境（Windows 服务 / systemd / Docker / 云托管）跳过这一步。
 
@@ -44,7 +44,25 @@ python -m pytest -q                             # 38 passed
 
 约束：扩展名限 `.pdf` `.docx` `.txt` `.md`，单文件 ≤ 50MB，文件名全库唯一。列表的 `?limit=` 取值 1..200。
 
-状态码：重名 `409`、参数不合法 `422`、超 50MB `413`、`limit` 越界 `400`、文档不存在 `404`。
+### 错误响应
+
+所有失败都是同一个形状，客户端只判断 `error`，`detail` 给人看：
+
+```json
+{"error": "conflict", "detail": "文件名已存在: a.pdf"}
+```
+
+| status | error | 什么时候 |
+|---|---|---|
+| 400 | `invalid_limit` | `?limit=` 不在 1..200 |
+| 404 | `not_found` | 文档 id 不存在 |
+| 404 | `http_404` | 路由本身不存在 |
+| 409 | `conflict` | 文件名重复 |
+| 413 | `payload_too_large` | 单文件超 50MB |
+| 422 | `validation_error` | 请求体字段不合法（`detail` 是逐字段列表） |
+| 422 | `unsupported_extension` | 扩展名不在白名单 |
+| 422 | `empty_file` | 上传了 0 字节文件 |
+| 500 | `internal_error` | 未捕获异常；堆栈只进服务日志 |
 
 ## 配置
 
@@ -85,6 +103,7 @@ SQL 全文在 [sql/reports.sql](sql/reports.sql)，用 psql / DBeaver 打开就�
 db.py                  数据库连接、建表 DDL、.env 读取
 repo.py                仓库层接口 + 两个实现：PgRepo（生产）/ InMemoryRepo（测试）
 models.py              Pydantic 请求与响应模型，422 就长在这里
+errors.py              统一错误体：AppError 家族 + 四个异常处理器
 main.py                全部 HTTP 路由与上传落盘逻辑
 reports.py             报表查询的装载与终端排版（SQL 不在代码里）
 sql/reports.sql        三条报表查询正文，任何 SQL 客户端都能直接打开跑
