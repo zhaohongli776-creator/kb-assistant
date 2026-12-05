@@ -24,7 +24,8 @@ python -m uvicorn main:app --reload --port 8000
 跑测试：
 
 ```bash
-python scripts/check.py                          # 推荐：从任何目录跑都对，先报数据库状态
+D:\kb-assistant\test.cmd                         # 最稳：从任何目录、任何 shell 都行
+python scripts/check.py                          # 同上，另外先报数据库状态
 cd D:\kb-assistant && python -m pytest -q        # 52 passed
 ```
 

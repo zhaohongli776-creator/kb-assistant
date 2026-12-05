@@ -172,6 +172,8 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 10. **`python -m pytest -q` 的 rootdir 取当前目录，不是仓库根。** 2026-12-05 在 `D:\` 里跑了一次：pytest 从盘根开始递归收集，`D:\ppt-master\...\ppt_to_md.py` 被 import；那个脚本自己把 pgAdmin 附带的 Python 库塞进 `sys.path`，于是 `PIL` 解析到 `D:\postgresql\pgsql\1\pgAdmin 4\python\Lib\site-packages\PIL`——那份缺 `_imaging` 扩展，`ImportError` 在 collection 阶段把 `SystemExit` 抛穿，收场是 `INTERNALERROR` + `22 errors`，看着像本项目崩了，其实本项目一行代码都没跑到。
     `pyproject.toml` 里的 `testpaths = ["tests"]` 只对 rootdir 生效，cwd 一变它就管不着；补 `-c pyproject.toml --rootdir ...` 但**不给目标路径**同样没用，收集起点仍然是 cwd（实测仍炸）。两条可靠跑法：cwd 必须是 `D:\kb-assistant`；或在任何目录跑 `python scripts/check.py`，它自己切到仓库根并先报数据库状态。
 
+    同一个坑的第三个版本：在 `C:\Users\<用户>` 里跑 `python -m pytest -q` 会直接把解释器打崩（`Current thread's C stack trace` + `SystemExit`），因为主目录下 pytest 会去翻 `AppData`、缓存目录和一堆无关文件。所以"谁都能跑"的那条路不能是 `python -m pytest`，只能是包一层：仓库根的 `test.cmd`（`cd /d "%~dp0"` 后跑 pytest），双击或从任何目录用绝对路径调用都行。
+
 ## M1 收工验证记录
 
 一次性验收，留着备查：
