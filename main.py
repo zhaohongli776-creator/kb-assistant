@@ -21,12 +21,14 @@ from contextlib import closing
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, UploadFile, status
 
+import errors
 from models import DocumentIn, DocumentOut, HealthOut
 from repo import DocRepo, DuplicateFilename, InMemoryRepo, PgRepo
 
 app = FastAPI(title="KB Assistant · M1", version="0.1.0")
+errors.install(app)  # 一种错误体：{"error": <稳定标识>, "detail": <人话>}
 
 # 上传约束：与 models.DocumentIn 的校验保持一致，这里是拿文件时再挡一次。
 ALLOWED_EXT = (".pdf", ".docx", ".txt", ".md")
@@ -47,12 +49,14 @@ def _safe_filename(raw: str | None) -> str:
     只取最后一段，再按白名单卡扩展名，别让请求决定磁盘路径。
     """
     if not raw:
-        raise HTTPException(422, "缺少文件名")
+        raise errors.UnprocessableEntity("缺少文件名")
     name = PurePosixPath(raw.replace("\\", "/")).name.strip()
     if not name or name in {".", ".."} or len(name) > 255:
-        raise HTTPException(422, f"文件名非法: {raw!r}")
+        raise errors.UnprocessableEntity(f"文件名非法: {raw!r}", code="invalid_filename")
     if PurePosixPath(name).suffix.lower() not in ALLOWED_EXT:
-        raise HTTPException(422, f"扩展名只支持 {'/'.join(ALLOWED_EXT)}")
+        raise errors.UnprocessableEntity(
+            f"扩展名只支持 {'/'.join(ALLOWED_EXT)}", code="unsupported_extension"
+        )
     return name
 
 
@@ -98,7 +102,7 @@ def create_document(payload: DocumentIn, repo: DocRepo = Depends(get_repo)) -> D
     try:
         row = repo.create(payload.filename, payload.size_bytes)
     except DuplicateFilename as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, f"文件名已存在: {exc}") from exc
+        raise errors.Conflict(f"文件名已存在: {exc}") from exc
     return DocumentOut(**row)
 
 
@@ -125,7 +129,7 @@ async def upload_document(
             while chunk := await file.read(CHUNK):
                 size += len(chunk)
                 if size > MAX_BYTES:
-                    raise HTTPException(413, "文件超过 50MB 上限")
+                    raise errors.PayloadTooLarge("文件超过 50MB 上限")
                 fh.write(chunk)
     except BaseException:
         tmp.unlink(missing_ok=True)     # 超限/中断都不留半截文件
@@ -135,14 +139,14 @@ async def upload_document(
 
     if size == 0:
         tmp.unlink(missing_ok=True)
-        raise HTTPException(422, "空文件")
+        raise errors.UnprocessableEntity("空文件", code="empty_file")
 
     tmp.replace(final)                  # 同盘改名，原子
     try:
         row = repo.create(name, size, final_name)
     except DuplicateFilename as exc:
         final.unlink(missing_ok=True)   # 库拒绝 → 磁盘也回收，别留孤儿
-        raise HTTPException(status.HTTP_409_CONFLICT, f"文件名已存在: {exc}") from exc
+        raise errors.Conflict(f"文件名已存在: {exc}") from exc
     except BaseException:
         final.unlink(missing_ok=True)
         raise
@@ -152,7 +156,7 @@ async def upload_document(
 @app.get("/documents", response_model=list[DocumentOut])
 def list_documents(limit: int = 50, repo: DocRepo = Depends(get_repo)) -> list[DocumentOut]:
     if not 1 <= limit <= 200:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "limit 必须在 1..200")
+        raise errors.BadRequest("limit 必须在 1..200", code="invalid_limit")
     return [DocumentOut(**r) for r in repo.list(limit)]
 
 
@@ -160,7 +164,7 @@ def list_documents(limit: int = 50, repo: DocRepo = Depends(get_repo)) -> list[D
 def get_document(doc_id: int, repo: DocRepo = Depends(get_repo)) -> DocumentOut:
     row = repo.get(doc_id)
     if row is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"文档不存在: {doc_id}")
+        raise errors.NotFound(f"文档不存在: {doc_id}")
     return DocumentOut(**row)
 
 
@@ -168,6 +172,6 @@ def get_document(doc_id: int, repo: DocRepo = Depends(get_repo)) -> DocumentOut:
 def delete_document(doc_id: int, repo: DocRepo = Depends(get_repo)) -> None:
     row = repo.get(doc_id)
     if row is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"文档不存在: {doc_id}")
+        raise errors.NotFound(f"文档不存在: {doc_id}")
     repo.delete(doc_id)
     _remove_stored(row.get("stored_path"))
