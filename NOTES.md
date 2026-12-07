@@ -122,6 +122,34 @@ python scripts/peek.py --clean    # 删掉它
 
 改造成本比想象低：`main.py` 里把 8 处 `HTTPException(...)` 换成 `errors.NotFound/Conflict/...`，一行 `errors.install(app)`，全部测试只断言状态码，所以一条都没改。
 
+## 解析层：为什么"抽不出文本"是正常返回（parsers.py）
+
+W3 的第一层。上传来的文件得先变成纯文本，才有切片可言。这一层只有两个责任：拿到文本，或者把"拿不到"分成可区分的两种。
+
+| 情形 | 处理 | 理由 |
+|---|---|---|
+| 不是 PDF / 文件损坏 | `ParseError` → 422，回滚已落盘的文件 | 重试一万次也不会好 |
+| 扫描件（没有文本层） | 返回 `""`，调用方标 `status: no_text` | 不是故障，是这类文件的性质 |
+| 加密但空口令能开 | 先 `decrypt("")` 再抽 | 大量 PDF 只设了权限口令，打开口令为空 |
+
+把扫描件也当异常抛，批量导入 100 份里那 30 份扫描件会全部失败重试，而它们永远不会成功——队列被永远不会成功的任务堵死。"返回空字符串"是诚实的答案，让上层能统计"这批素材里有多少要 OCR"。
+
+三个实现细节：
+
+1. **页间用 `\n\n` 而不是 `\n`。** `chunks.page_no` 就靠这个边界还原：切块时数到第几个空行，就知道这块在第几页。用单换行会把这个信息烧掉，之后只能靠猜。
+2. **异常一律包成 `ParseError` 并带文件名。** pypdf 对坏文件抛的类型不固定（`PdfStreamError`、`EmptyFileError`……），调用方不该认识这些名字；批处理日志里也得能指认是哪个文件。
+3. **测试样本是现场搓的 PDF。** `tests/test_parsers.py` 里的 `_build_pdf` 拼最小合法 PDF、xref 偏移量当场算。不往 git 塞二进制，还能精确造出"两页""空文本层""坏字节"这些形态。
+
+真实文件另验一次，因为手搓 PDF 覆盖不到 ToUnicode CMap 和中文子集字体：
+
+```powershell
+python scripts\parse.py "某个中文 PDF.pdf" --stat
+文件：结构设计原理考点知识讲义.pdf
+字符：21131   块（页）：26   平均每块：812 字
+```
+
+26 页抽出 26 块、中文无乱码，页边界和编码两条都过。
+
 ## 测试
 
 唯一入口是 `python -m pytest`。别用 `python tests/test_repo.py` 直接跑测试文件——那完全不经过 pytest，`sys.path[0]` 变成 `tests\`，`from repo import ...` 必然 `ModuleNotFoundError`。
@@ -129,8 +157,8 @@ python scripts/peek.py --clean    # 删掉它
 仓库根的 `conftest.py` 与 `pyproject.toml` 里的 `pythonpath = ["."]` 负责把仓库根塞进 `sys.path`，两者互补（老版本 pytest 不认 `pythonpath`，靠 conftest 兜底）。从任何工作目录跑都该全绿。
 
 ```
-52 passed                       数据库在跑
-35 passed, 17 skipped          数据库不可达，真库那 17 条自动 skip（test_pg_repo 4 + test_chunks 5 + test_reports 3 + test_chunks_query 5）
+57 passed                       数据库在跑
+40 passed, 17 skipped          数据库不可达，真库那 17 条自动 skip（test_pg_repo 4 + test_chunks 5 + test_reports 3 + test_chunks_query 5）
 ```
 
 看到 skip 不是通过，先把数据库起起来。这条踩过两次：PostgreSQL 挂了几天没人发现，`pytest` 一直报绿，实际真库约束一条都没验。

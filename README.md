@@ -112,19 +112,21 @@ db.py                  数据库连接、建表 DDL、.env 读取
 repo.py                仓库层接口 + 两个实现：PgRepo（生产）/ InMemoryRepo（测试）
 models.py              Pydantic 请求与响应模型，422 就长在这里
 errors.py              统一错误体：AppError 家族 + 四个异常处理器
+parsers.py             解析层：文件 → 纯文本，扫描件返回空字符串而不是异常
 main.py                全部 HTTP 路由与上传落盘逻辑
 reports.py             报表查询的装载与终端排版（SQL 不在代码里）
 sql/reports.sql        三条报表查询正文，任何 SQL 客户端都能直接打开跑
 scripts/pg.ps1         Windows 解压版 PostgreSQL 启停
 scripts/seed_demo.py   给报表造 20 条演示数据，随时可清
 scripts/peek.py        切片层三个带参数查询的终端视图，附 demo 数据开关
+scripts/parse.py       拿真文件手工验解析层：字数、页数、前 N 字
 static/swagger/        Swagger UI 静态资源，/docs 自托管用，不依赖外网
-tests/                 接口、上传落盘、仓库层、真库约束、报表查询、切片聚合
+tests/                 接口、上传落盘、仓库层、真库约束、报表查询、切片聚合、解析
 ```
 
 ## 已知限制
 
-- 不解析文档内容，只信扩展名；改过扩展名的可执行文件会照收
+- 解析只覆盖 PDF 的文本层：Word / Excel 还没有解析器；扫描件不 OCR，返回空文本由上层标 `status: no_text`
 - `chunks` 表结构已经建好（外键级联、切片序号唯一），但还没有代码往里写切片
 - 报表查询是写死的三条，不吃参数：要按日期区间或租户过滤，得改 `sql/reports.sql`
 - 没有鉴权、没有分页游标、没有软删除
