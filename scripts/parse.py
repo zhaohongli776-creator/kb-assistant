@@ -19,6 +19,30 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import parsers  # noqa: E402
 
 
+def _suggest_candidates(directory: Path, limit: int = 5) -> None:
+    """文件不存在时列一下同目录里能解析的。
+
+    加这个是因为我自己在文档里写过 `python scripts/parse.py "任意.docx"`，
+    结果有人直接原样粘进来跑——占位符得靠环境自己指出真名，不能指望人翻译。
+    """
+    try:
+        found = sorted(
+            p.name
+            for p in directory.iterdir()
+            if p.is_file() and p.suffix.lower() in parsers.SUPPORTED_SUFFIXES
+        )
+    except OSError:
+        return
+    if not found:
+        print(f"（{directory.resolve()} 下没有 {'/'.join(sorted(parsers.SUPPORTED_SUFFIXES))} 文件，把真实路径给它）")
+        return
+    print("这个目录下能解析的：")
+    for name in found[:limit]:
+        print(f"  {name}")
+    if len(found) > limit:
+        print(f"  ……还有 {len(found) - limit} 个")
+
+
 def main(argv: list[str]) -> int:
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 
@@ -32,6 +56,11 @@ def main(argv: list[str]) -> int:
     if "--chars" in argv:
         chars = int(argv[argv.index("--chars") + 1])
     stat_only = "--stat" in argv
+
+    if not target.is_file():
+        print(f"文件不存在：{target.resolve()}")
+        _suggest_candidates(target.parent if str(target.parent) else Path("."))
+        return 1
 
     try:
         text = parsers.parse(target)

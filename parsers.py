@@ -129,6 +129,9 @@ _PARSERS = {
     ".docx": parse_docx,
 }
 
+# 给 CLI 和上传链用的公开清单：哪些扩展名能进来
+SUPPORTED_SUFFIXES = frozenset(_PARSERS)
+
 
 def parse(path: str | Path) -> str:
     """按扩展名分派。上传链只调这一个入口，格式分支集中在一处。"""
