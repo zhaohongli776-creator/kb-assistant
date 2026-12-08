@@ -14,8 +14,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Iterator
 
+from docx import Document
+from docx.table import Table
+from docx.text.paragraph import Paragraph
 from pypdf import PdfReader
+
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
 class ParseError(Exception):
@@ -53,3 +59,87 @@ def parse_pdf(path: str | Path) -> str:
             raise ParseError(f"第 {i} 页解析失败: {p.name} ({type(exc).__name__})") from exc
 
     return "\n\n".join(pages).strip()
+
+
+def _iter_body_blocks(document: Document) -> Iterator[Paragraph | Table]:
+    """按文档里的真实顺序吐出段落和表格。
+
+    为什么不用 `document.paragraphs`：那个属性只收集 `<w:p>`，表格整张消失。
+    企业文档里表格常常才是重点（指标、参数、报价），丢表格等于丢正文。
+    这里直接走 body 的 XML 子节点，`<w:p>` 和 `<w:tbl>` 谁在前谁先出。
+    `<w:sectPr>` 这类节属性节点被跳过，它们没有可读文本。
+    """
+    for child in document.element.body.iterchildren():
+        if child.tag == f"{_W}p":
+            yield Paragraph(child, document)
+        elif child.tag == f"{_W}tbl":
+            yield Table(child, document)
+
+
+def _table_to_text(table: Table) -> str:
+    """一张表转成多行文本，单元格之间用 ` | `。
+
+    选 ` | ` 不选制表符：文本最终要进日志、进切片预览，制表符在那里看不见，
+    而竖线在纯文本里是分隔符的通行写法，人一眼能看懂这是表格。
+    单元格内的换行压成空格，保证"一行表格文本 = 一行源表格"。
+    """
+    rows: list[str] = []
+    for row in table.rows:
+        cells = [" ".join(cell.text.split()) for cell in row.cells]
+        last = max((i for i, cell in enumerate(cells) if cell), default=-1)
+        if last >= 0:  # 整行空白的行不要，Word 里常拿它当间距
+            # 只切到最后一个非空单元格，避免 "甲 | " 这种尾随分隔符,
+            # 也不用 rstrip 硬切——那会连内容里自带的竖线一起吃掉
+            rows.append(" | ".join(cells[: last + 1]))
+    return "\n".join(rows)
+
+
+def parse_docx(path: str | Path) -> str:
+    """抽出 Word 正文：段落一段一块，表格一张一块，块间空一行。
+
+    和 PDF 对齐的是"块"这个概念而不是"页"：PDF 一块 = 一页，Word 一块 = 一段
+    或一张表。下游切片器只认 `\\n\\n` 这一个分隔符，两种来源就能走同一条路。
+
+    Word 没有真实页码——分页是渲染时按纸张宽度算出来的，文件里不存。
+    所以 docx 的 `chunks.page_no` 一律为空，这不是缺陷，是格式本身如此。
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise ParseError(f"文件不存在: {p}")
+
+    try:
+        document = Document(str(p))
+    except Exception as exc:  # 不是 zip / 不是 OOXML / 加密，全在这里
+        raise ParseError(f"不是可读的 .docx: {p.name} ({type(exc).__name__})") from exc
+
+    blocks: list[str] = []
+    for block in _iter_body_blocks(document):
+        if isinstance(block, Paragraph):
+            text = block.text.strip()
+        else:
+            text = _table_to_text(block)
+        if text:
+            blocks.append(text)
+
+    return "\n\n".join(blocks).strip()
+
+
+_PARSERS = {
+    ".pdf": parse_pdf,
+    ".docx": parse_docx,
+}
+
+
+def parse(path: str | Path) -> str:
+    """按扩展名分派。上传链只调这一个入口，格式分支集中在一处。"""
+    p = Path(path)
+    suffix = p.suffix.lower()
+    parser = _PARSERS.get(suffix)
+    if parser is None:
+        hint = ""
+        if suffix == ".doc":
+            hint = "；老 .doc 格式先在 Word 里另存为 .docx"
+        elif suffix == ".xls":
+            hint = "；老 .xls 格式先另存为 .xlsx"
+        raise ParseError(f"不支持的格式: {suffix or '(无扩展名)'}（{p.name}）{hint}")
+    return parser(p)

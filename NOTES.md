@@ -150,6 +150,32 @@ python scripts\parse.py "某个中文 PDF.pdf" --stat
 
 26 页抽出 26 块、中文无乱码，页边界和编码两条都过。
 
+### Word：表格才是正文（parse_docx）
+
+docx 和 PDF 的难点不同。PDF 难在"文本能不能出来"，docx 难在"出来的顺序对不对"。
+
+python-docx 有个顺手的属性 `document.paragraphs`，但它只收集 `<w:p>`——**表格整张消失**。企业文档里表格常常才是要点（指标、参数、报价），先用 `paragraphs` 再补表格也救不回来，因为两者的先后顺序已经丢了。所以这里直接走 `document.element.body` 的 XML 子节点，`<w:p>` 和 `<w:tbl>` 谁在前谁先出（`_iter_body_blocks`）。
+
+| 决定 | 做法 | 理由 |
+|---|---|---|
+| 表格怎么进文本 | 一行表格 = 一行文本，单元格间 ` \| ` | 制表符在日志和切片预览里看不见；竖线是纯文本分隔的通行写法 |
+| 尾随空单元格 | 切到最后一个非空单元格为止 | `甲 \| ` 那个尾巴没有内容对应，是噪音；用 `rstrip` 硬切会把内容里自带的竖线一起吃掉 |
+| 空段落 | 丢掉 | Word 里常拿空行当间距，留着只会制造空块 |
+| 页码 | 一律没有 | 分页是渲染时按纸张宽度算的，文件里不存这个信息。`chunks.page_no` 为空不是缺陷 |
+
+**"块"是这条路线的统一口径。** PDF 一块 = 一页，Word 一块 = 一段或一张表，两者都用 `\n\n` 分隔。下游切片器只认这一个分隔符，就不用为来源分支。
+
+交叉验证同一份讲义的两种格式（同一份内容，两个解析器）：
+
+```
+结构设计原理考点知识讲义.pdf    字符：21131   块（页）：26   平均每块：812 字
+结构设计原理考点知识讲义.docx   字符：21022   块：401    平均每块：52 字
+```
+
+字数差 109（0.5%），差的量级正是 PDF 页眉页脚和 Word 段落切分的差，说明两个解析器抽的是同一份内容、没有大面积丢字。
+
+**401 块、平均 52 字是个警告，不是成果。** Word 天然自带段落边界，比 PDF 的"只能按页"更细，但一块一段会切出大量几十字的碎片，检索时既不够上下文、又会撞 top-k。所以块在这里的角色是**边界提示**而不是最终切片单位——D4 定切片策略时，要把相邻小块合到目标长度、同时不跨标题级别。这是 W3 后半段的核心问题。
+
 ## 测试
 
 唯一入口是 `python -m pytest`。别用 `python tests/test_repo.py` 直接跑测试文件——那完全不经过 pytest，`sys.path[0]` 变成 `tests\`，`from repo import ...` 必然 `ModuleNotFoundError`。
@@ -157,7 +183,7 @@ python scripts\parse.py "某个中文 PDF.pdf" --stat
 仓库根的 `conftest.py` 与 `pyproject.toml` 里的 `pythonpath = ["."]` 负责把仓库根塞进 `sys.path`，两者互补（老版本 pytest 不认 `pythonpath`，靠 conftest 兜底）。从任何工作目录跑都该全绿。
 
 ```
-57 passed                       数据库在跑
+62 passed                       数据库在跑
 40 passed, 17 skipped          数据库不可达，真库那 17 条自动 skip（test_pg_repo 4 + test_chunks 5 + test_reports 3 + test_chunks_query 5）
 ```
 
