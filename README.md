@@ -112,7 +112,7 @@ db.py                  数据库连接、建表 DDL、.env 读取
 repo.py                仓库层接口 + 两个实现：PgRepo（生产）/ InMemoryRepo（测试）
 models.py              Pydantic 请求与响应模型，422 就长在这里
 errors.py              统一错误体：AppError 家族 + 四个异常处理器
-parsers.py             解析层：文件 → 纯文本（PDF 文本层 / Word 正文+表格），扫描件返回空字符串而不是异常
+parsers.py             解析层：文件 → 纯文本（PDF 文本层 / Word 正文+表格 / Excel 单元格），抽不出文本时返回空字符串而不是异常
 main.py                全部 HTTP 路由与上传落盘逻辑
 reports.py             报表查询的装载与终端排版（SQL 不在代码里）
 sql/reports.sql        三条报表查询正文，任何 SQL 客户端都能直接打开跑
@@ -126,8 +126,8 @@ tests/                 接口、上传落盘、仓库层、真库约束、报表
 
 ## 已知限制
 
-- 解析覆盖 PDF 的文本层和 Word 的正文+表格：Excel 还没有解析器；`.doc`/`.xls` 老格式直接拒（提示另存为新格式）；扫描件与纯图 docx 不 OCR，返回空文本由上层标 `status: no_text`
-- Word 没有页码——分页是渲染时算的，文件里不存，所以 docx 的 `chunks.page_no` 一律为空
+- 解析覆盖 PDF 文本层、Word 正文+表格、Excel 单元格：扫描件与纯图 docx 不 OCR，返回空文本由上层标 `status: no_text`；`.doc`/`.xls` 老格式直接拒（提示另存为新格式）
+- Word 和 Excel 都没有页码——分页是渲染时算的，文件里不存，所以这几类的 `chunks.page_no` 一律为空
 - `chunks` 表结构已经建好（外键级联、切片序号唯一），但还没有代码往里写切片
 - 报表查询是写死的三条，不吃参数：要按日期区间或租户过滤，得改 `sql/reports.sql`
 - 没有鉴权、没有分页游标、没有软删除

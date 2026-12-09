@@ -13,12 +13,15 @@
 """
 from __future__ import annotations
 
+from datetime import datetime, time as dtime
 from pathlib import Path
 from typing import Iterator
 
 from docx import Document
 from docx.table import Table
 from docx.text.paragraph import Paragraph
+from openpyxl import load_workbook
+from openpyxl.worksheet.worksheet import Worksheet
 from pypdf import PdfReader
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -124,9 +127,125 @@ def parse_docx(path: str | Path) -> str:
     return "\n\n".join(blocks).strip()
 
 
+def _cell_text(value: object) -> str:
+    """单元格值转文本。空白返回空串，整数别带 .0。"""
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        # openpyxl 把整数也读成 float，4800 会变成 "4800.0"，检索时对不上
+        return str(int(value))
+    if isinstance(value, datetime) and value.time() == dtime(0, 0):
+        # 日期在 Excel 里是带时间的，整数日期显示成 "2026-12-09" 才像人写的
+        return value.date().isoformat()
+    # 单元格内换行会破坏"一行表格 = 一行文本"，压成空格
+    return " ".join(str(value).split())
+
+
+def _merged_anchors(ws: Worksheet) -> dict[tuple[int, int], tuple[int, int]]:
+    """合并区域里每个格子都指向左上角的坐标。
+
+    不铺平会出这个现象：表头 A1:C1 合并写着"材料参数"，读出来是
+    `材料参数 | None | None`，后面每一列的含义全丢了。企业 Excel 的表头
+    大量合并，这一条不做，抽出来的表就只剩第一列有意义。
+    """
+    anchors: dict[tuple[int, int], tuple[int, int]] = {}
+    for rng in ws.merged_cells.ranges:
+        for row in range(rng.min_row, rng.max_row + 1):
+            for col in range(rng.min_col, rng.max_col + 1):
+                anchors[(row, col)] = (rng.min_row, rng.min_col)
+    return anchors
+
+
+def _resolved_value(
+    ws_value: Worksheet,
+    ws_formula: Worksheet,
+    row: int,
+    col: int,
+    anchors: dict[tuple[int, int], tuple[int, int]],
+) -> object:
+    """取一格的值：算出过的值优先，没算过就给公式原文。
+
+    为什么要开两遍文件：openpyxl 的 `data_only` 是打开时决定的，一个
+    workbook 里看不到"公式"和"缓存值"两样。只读值的话，程序生成、从没在
+    Excel 里打开过的工作簿读出来全是空——而且不是整本空，是有标题行、
+    公式列全消失，最难看的那种。
+    """
+    src = anchors.get((row, col), (row, col))
+    value = ws_value.cell(row=src[0], column=src[1]).value
+    if value is not None:
+        return value
+    formula = ws_formula.cell(row=src[0], column=src[1]).value
+    return formula if isinstance(formula, str) and formula.startswith("=") else None
+
+
+def _sheet_to_text(ws_value: Worksheet, ws_formula: Worksheet) -> str:
+    """一张工作表转成多行文本，一行源表 = 一行文本，单元格间 ` | `。
+
+    和 Word 的表格用同一个分隔符和同一种"一行一条"的形状，这样下游看到
+    `a | b | c` 就知道是表格行，不用问它来自哪种文件。
+    """
+    anchors = _merged_anchors(ws_value)
+    lines: list[str] = []
+    for row in ws_value.iter_rows():
+        cells = [
+            _cell_text(_resolved_value(ws_value, ws_formula, c.row, c.column, anchors))
+            for c in row
+        ]
+        nonempty = [text for text in cells if text]
+        if len(nonempty) > 1 and len(set(nonempty)) == 1:
+            # 整行都是同一个值 = 一条横跨全表的合并标题。铺平后它会出现
+            # N 遍（真实文件里见过 5 遍），对检索是纯噪音，还白占字数预算。
+            cells = [nonempty[0]]
+        last = max((i for i, text in enumerate(cells) if text), default=-1)
+        if last >= 0:  # 整行空白不要；尾部空列切掉，别留一串竖线
+            lines.append(" | ".join(cells[: last + 1]))
+    return "\n".join(lines)
+
+
+def _workbook_blocks(path: Path) -> list[str]:
+    """一本工作簿的块列表，一个非空 sheet 一块，块首标 sheet 名。
+
+    sheet 名要留下：企业 Excel 常年是多页的（汇总/明细/参数），切片里
+    不知道出处就没法回答"这个数在哪张表里"。
+    """
+    wb_values = load_workbook(str(path), data_only=True)
+    try:
+        wb_formulas = load_workbook(str(path), data_only=False)
+        try:
+            blocks: list[str] = []
+            for ws_value, ws_formula in zip(wb_values.worksheets, wb_formulas.worksheets):
+                text = _sheet_to_text(ws_value, ws_formula)
+                if text:
+                    blocks.append(f"[sheet: {ws_value.title}]\n{text}")
+            return blocks
+        finally:
+            wb_formulas.close()
+    finally:
+        wb_values.close()
+
+
+def parse_xlsx(path: str | Path) -> str:
+    """抽出工作簿的单元格文本：一个 sheet 一块，块间空一行。
+
+    检索要的是"钢筋单价 4800"，不是"=VLOOKUP(...)"，所以算出过的值优先；
+    只有值缺失的那一格才退到公式原文。取值顺序在 `_resolved_value` 里。
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise ParseError(f"文件不存在: {p}")
+
+    try:
+        blocks = _workbook_blocks(p)
+    except Exception as exc:  # 不是 zip / 不是 OOXML / 加密，全在这里
+        raise ParseError(f"不是可读的 .xlsx: {p.name} ({type(exc).__name__})") from exc
+
+    return "\n\n".join(blocks).strip()
+
+
 _PARSERS = {
     ".pdf": parse_pdf,
     ".docx": parse_docx,
+    ".xlsx": parse_xlsx,
 }
 
 # 给 CLI 和上传链用的公开清单：哪些扩展名能进来

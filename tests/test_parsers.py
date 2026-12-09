@@ -12,9 +12,10 @@ docx 的样本反过来：直接用 python-docx 生成再读回来（`_build_doc
 from __future__ import annotations
 
 import docx
+import openpyxl
 import pytest
 
-from parsers import ParseError, parse, parse_docx, parse_pdf
+from parsers import ParseError, parse, parse_docx, parse_pdf, parse_xlsx
 
 
 def _build_pdf(texts: list[str]) -> bytes:
@@ -169,3 +170,101 @@ def test_parse_dispatches_by_suffix_and_explains_legacy_doc(tmp_path):
     with pytest.raises(ParseError) as exc:
         parse(unknown)
     assert ".txt" in str(exc.value)
+
+
+def _build_xlsx(tmp_path, sheets: list[tuple[str, list[list[object]]]], name: str = "sample.xlsx"):
+    """生成样本工作簿。sheets 里 (sheet 名, 行列表)，空行传 [None, None]。"""
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)  # 去掉默认那张空 Sheet，免得干扰"空 sheet 跳过"的断言
+    for title, rows in sheets:
+        ws = wb.create_sheet(title)
+        for row in rows:
+            ws.append(row)
+    path = tmp_path / name
+    wb.save(str(path))
+    return path
+
+
+def test_parse_xlsx_renders_one_line_per_row(tmp_path):
+    """一行源表 = 一行文本，单元格间 ` | `，和 Word 表格同一个形状。
+
+    整数不能带 .0：openpyxl 把 4800 读成 float，直接 str 会变成 "4800.0"，
+    检索"4800"就命中不了。
+    """
+    path = _build_xlsx(
+        tmp_path,
+        [("Sheet", [["材料", "数量", "单价"], ["钢筋", 12, 4800]])],
+    )
+    assert parse_xlsx(path) == "[sheet: Sheet]\n材料 | 数量 | 单价\n钢筋 | 12 | 4800"
+
+
+def test_parse_xlsx_labels_sheets_and_skips_empty_ones(tmp_path):
+    """多 sheet 要标出处，空 sheet 不产出空块。
+
+    企业 Excel 常年是"汇总/明细/参数"多页，切片里不知道它出自哪张表，
+    就没法回答"这个数在哪一页"。
+    """
+    path = _build_xlsx(
+        tmp_path,
+        [
+            ("汇总", [["项", "额"], ["总价", 1200]]),
+            ("空表", []),
+            ("明细", [["编号", "名称"], [1, "钢筋"]]),
+        ],
+    )
+    assert parse_xlsx(path) == (
+        "[sheet: 汇总]\n项 | 额\n总价 | 1200"
+        "\n\n"
+        "[sheet: 明细]\n编号 | 名称\n1 | 钢筋"
+    )
+
+
+def test_parse_xlsx_trims_blank_rows_and_trailing_cells(tmp_path):
+    """空行不产块，尾部空列不产竖线——纯文本里那都是噪音。"""
+    path = _build_xlsx(
+        tmp_path,
+        [("Sheet", [["项目", "值"], [None, None], ["钢筋", 12, None, None]])],
+    )
+    assert parse_xlsx(path) == "[sheet: Sheet]\n项目 | 值\n钢筋 | 12"
+
+
+def test_parse_xlsx_fills_merged_cells(tmp_path):
+    """合并单元格：纵向的铺平，整行横向的只留一份。
+
+    纵向合并不铺平会丢语义：`钢筋 | 12` 和空着的那行，看不出两行同属一类。
+    整行横向合并铺平则是纯噪音——真实文件里见过同一个标题重复 5 遍。
+    """
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "参数"
+    ws["A1"] = "材料参数"
+    ws.merge_cells("A1:C1")  # 横跨全表的大标题
+    ws["A2"] = "钢筋"
+    ws.merge_cells("A2:A3")  # 一个分类值管两行
+    ws["B2"], ws["C2"] = 12, 4800
+    ws["B3"], ws["C3"] = 8, 4100
+    path = tmp_path / "merged.xlsx"
+    wb.save(str(path))
+
+    assert parse_xlsx(path) == (
+        "[sheet: 参数]\n材料参数\n钢筋 | 12 | 4800\n钢筋 | 8 | 4100"
+    )
+
+
+def test_parse_xlsx_falls_back_to_formulas_without_cached_values(tmp_path):
+    """值缓存缺失时退到公式文本。
+
+    Excel 只有自己算过一次才把结果写进文件；程序生成、从没被 Excel 打开过的
+    工作簿，data_only=True 读出来全是空。这时给公式，比让人以为文件是空的强。
+    """
+    path = _build_xlsx(tmp_path, [("Sheet", [["合计"], ["=1+1"]])])
+    assert "=1+1" in parse_xlsx(path)
+
+
+def test_parse_xlsx_rejects_non_xlsx_bytes(tmp_path):
+    """扩展名叫 .xlsx 不代表是 OOXML 包。"""
+    bad = tmp_path / "junk.xlsx"
+    bad.write_bytes(b"definitely not a zip\n")
+    with pytest.raises(ParseError) as exc:
+        parse_xlsx(bad)
+    assert "junk.xlsx" in str(exc.value)
