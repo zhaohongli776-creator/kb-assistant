@@ -15,7 +15,7 @@ import docx
 import openpyxl
 import pytest
 
-from parsers import ParseError, parse, parse_docx, parse_pdf, parse_xlsx
+from parsers import ParseError, parse, parse_blocks, parse_docx, parse_pdf, parse_xlsx
 
 
 def _build_pdf(texts: list[str]) -> bytes:
@@ -165,11 +165,11 @@ def test_parse_dispatches_by_suffix_and_explains_legacy_doc(tmp_path):
     message = str(exc.value)
     assert ".docx" in message and "另存为" in message
 
-    unknown = tmp_path / "note.txt"
+    unknown = tmp_path / "note.rtf"
     unknown.write_text("hello", encoding="utf-8")
     with pytest.raises(ParseError) as exc:
         parse(unknown)
-    assert ".txt" in str(exc.value)
+    assert ".rtf" in str(exc.value)
 
 
 def _build_xlsx(tmp_path, sheets: list[tuple[str, list[list[object]]]], name: str = "sample.xlsx"):
@@ -268,3 +268,51 @@ def test_parse_xlsx_rejects_non_xlsx_bytes(tmp_path):
     with pytest.raises(ParseError) as exc:
         parse_xlsx(bad)
     assert "junk.xlsx" in str(exc.value)
+
+
+# ---------------------------------------------------------------- 结构块
+#
+# parse_blocks 是切片器的入口。块的区别不只是文字：页要带 page_no，
+# 表要能被切片器认出表头，sheet 要带表名。下面四条钉的是这些结构信息。
+
+
+def test_parse_blocks_keeps_pdf_page_numbers(tmp_path):
+    pdf = tmp_path / "pages.pdf"
+    pdf.write_bytes(_build_pdf(["Alpha", "Beta"]))
+    blocks = parse_blocks(pdf)
+    assert [(b.kind, b.page_no, b.text) for b in blocks] == [
+        ("page", 1, "Alpha"),
+        ("page", 2, "Beta"),
+    ]
+
+
+def test_parse_blocks_marks_docx_tables(tmp_path):
+    path = _build_docx(
+        tmp_path, [("p", "引言"), ("t", [["指标", "值"], ["召回率", "0.82"]])]
+    )
+    blocks = parse_blocks(path)
+    assert [b.kind for b in blocks] == ["paragraph", "table"]
+    assert blocks[1].text == "指标 | 值\n召回率 | 0.82"
+
+
+def test_parse_blocks_labels_xlsx_sheets(tmp_path):
+    path = _build_xlsx(tmp_path, [("汇总", [["项", "额"], ["总价", 1200]])])
+    blocks = parse_blocks(path)
+    assert len(blocks) == 1
+    assert (blocks[0].kind, blocks[0].sheet) == ("sheet", "汇总")
+    assert blocks[0].text == "项 | 额\n总价 | 1200"
+
+
+def test_parse_blocks_splits_plain_text_on_blank_lines(tmp_path):
+    path = tmp_path / "note.md"
+    path.write_text("# 标题\n\n正文第一段\n\n正文第二段", encoding="utf-8")
+    blocks = parse_blocks(path)
+    assert [b.text for b in blocks] == ["# 标题", "正文第一段", "正文第二段"]
+    assert all(b.kind == "paragraph" for b in blocks)
+
+
+def test_parse_blocks_decodes_gbk_text(tmp_path):
+    """Windows 记事本导出的 txt 常是 GBK，不是 UTF-8。"""
+    path = tmp_path / "gbk.txt"
+    path.write_bytes("中文编码".encode("gbk"))
+    assert parse_blocks(path)[0].text == "中文编码"

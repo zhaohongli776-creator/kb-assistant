@@ -1,4 +1,4 @@
-"""文档解析层：把上传的文件变成纯文本。
+"""文档解析层：把上传的文件变成纯文本，以及切片器要的块。
 
 为什么单独一层：M2 之后所有东西——切片、embedding、检索、引用——都建立在
 "一页/一段纯文本"上。解析这一层只有两个责任：拿到文本，或者在拿不到的时候
@@ -10,12 +10,19 @@
 
 把扫描件也当异常抛，会让"批量导入 100 份"里 30 份扫描件全部失败重试，
 而它们永远不会成功。空字符串是诚实的答案。
+
+对外两个入口：
+- `parse(path)`：整份文件的纯文本。人看、日志看、老调用方看。
+- `parse_blocks(path)`：带结构的块列表，给切片器。块自己记着来自哪一页、
+  哪张表，切片器才能还原 `page_no`、给 Excel 每片重复表头。块是切片的输入单位。
 """
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from datetime import datetime, time as dtime
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from docx import Document
 from docx.table import Table
@@ -31,14 +38,46 @@ class ParseError(Exception):
     """解析不出来。带文件名，因为调用方往往在批处理里，日志得能指认是哪个。"""
 
 
-def parse_pdf(path: str | Path) -> str:
-    """抽出 PDF 的文本层，按页序拼接，页间空一行。
+@dataclass(frozen=True)
+class Block:
+    """解析出来的一个结构块。切片器只看它，不看文件格式。
 
-    不做 OCR：扫描件会返回空字符串，这是已知限制，不在这里猜（见 NOTES）。
-    页间用 `\\n\\n` 而不是 `\\n`，是因为切片时要能按页边界下刀，
-    后面 `chunks.page_no` 就是靠这个还原出来的。
+    kind 的四种取值：
+    - page      PDF 的一页，`page_no` 从 1 开始
+    - paragraph Word 的一段、纯文本/markdown 的一段，边界没有语义，可以自由合并
+    - table     Word 的一张表，`text` 每行一条表格行，首行（或前几行）是表头
+    - sheet     Excel 的一张工作表，`text` 每行一条表格行，`sheet` 是表名
+
+    `text` 里不带 `[sheet: ...]` 这种标记，标记由渲染那一层加。切片器要拿
+    `sheet` 字段去重复表头，不该从字符串里反解自己刚拼进去的东西。
     """
-    p = Path(path)
+
+    text: str
+    kind: str
+    page_no: int | None = None
+    sheet: str | None = None
+
+
+def _render(block: Block) -> str:
+    """块 → 纯文本。Excel 的块首补一行 `[sheet: 名]`，多页工作簿才答得出出处。"""
+    if block.kind == "sheet" and block.sheet:
+        return f"[sheet: {block.sheet}]\n{block.text}"
+    return block.text
+
+
+def render_text(blocks: list[Block]) -> str:
+    """块列表 → 纯文本，与 `parse()` 的输出一致。
+
+    给"已经拿到块、只要文本"的调用方用（例如 scripts/parse.py 要同时报
+    块数和字数），避免为了拿文本把文件重新解析一遍。
+    """
+    return "\n\n".join(_render(block) for block in blocks).strip()
+
+
+# ---------------------------------------------------------------- PDF
+
+def _pdf_blocks(p: Path) -> list[Block]:
+    """每页一块。页间在渲染时用空行分隔，切片器靠页边界还原 page_no。"""
     if not p.is_file():
         raise ParseError(f"文件不存在: {p}")
 
@@ -54,15 +93,28 @@ def parse_pdf(path: str | Path) -> str:
         except Exception as exc:
             raise ParseError(f"PDF 已加密，需要口令: {p.name}") from exc
 
-    pages: list[str] = []
+    blocks: list[Block] = []
     for i, page in enumerate(reader.pages, start=1):
         try:
-            pages.append((page.extract_text() or "").strip())
+            text = (page.extract_text() or "").strip()
         except Exception as exc:
             raise ParseError(f"第 {i} 页解析失败: {p.name} ({type(exc).__name__})") from exc
+        # 空页也留块：位置要占住，否则后面页的 page_no 会整体前移一位
+        blocks.append(Block(text=text, kind="page", page_no=i))
+    return blocks
 
-    return "\n\n".join(pages).strip()
 
+def parse_pdf(path: str | Path) -> str:
+    """抽出 PDF 的文本层，按页序拼接，页间空一行。
+
+    不做 OCR：扫描件会返回空字符串，这是已知限制，不在这里猜（见 NOTES）。
+    页间用 `\\n\\n` 而不是 `\\n`，是因为切片时要能按页边界下刀，
+    后面 `chunks.page_no` 就是靠这个还原出来的。
+    """
+    return render_text(_pdf_blocks(Path(path)))
+
+
+# ---------------------------------------------------------------- Word
 
 def _iter_body_blocks(document: Document) -> Iterator[Paragraph | Table]:
     """按文档里的真实顺序吐出段落和表格。
@@ -97,16 +149,7 @@ def _table_to_text(table: Table) -> str:
     return "\n".join(rows)
 
 
-def parse_docx(path: str | Path) -> str:
-    """抽出 Word 正文：段落一段一块，表格一张一块，块间空一行。
-
-    和 PDF 对齐的是"块"这个概念而不是"页"：PDF 一块 = 一页，Word 一块 = 一段
-    或一张表。下游切片器只认 `\\n\\n` 这一个分隔符，两种来源就能走同一条路。
-
-    Word 没有真实页码——分页是渲染时按纸张宽度算出来的，文件里不存。
-    所以 docx 的 `chunks.page_no` 一律为空，这不是缺陷，是格式本身如此。
-    """
-    p = Path(path)
+def _docx_blocks(p: Path) -> list[Block]:
     if not p.is_file():
         raise ParseError(f"文件不存在: {p}")
 
@@ -115,17 +158,30 @@ def parse_docx(path: str | Path) -> str:
     except Exception as exc:  # 不是 zip / 不是 OOXML / 加密，全在这里
         raise ParseError(f"不是可读的 .docx: {p.name} ({type(exc).__name__})") from exc
 
-    blocks: list[str] = []
-    for block in _iter_body_blocks(document):
-        if isinstance(block, Paragraph):
-            text = block.text.strip()
+    blocks: list[Block] = []
+    for item in _iter_body_blocks(document):
+        if isinstance(item, Paragraph):
+            text, kind = item.text.strip(), "paragraph"
         else:
-            text = _table_to_text(block)
+            text, kind = _table_to_text(item), "table"
         if text:
-            blocks.append(text)
+            blocks.append(Block(text=text, kind=kind))
+    return blocks
 
-    return "\n\n".join(blocks).strip()
 
+def parse_docx(path: str | Path) -> str:
+    """抽出 Word 正文：段落一段一块，表格一张一块，块间空一行。
+
+    和 PDF 对齐的是"块"这个概念而不是"页"：PDF 一块 = 一页，Word 一块 = 一段
+    或一张表。下游切片器只认"块"这个单位，两种来源就能走同一条路。
+
+    Word 没有真实页码——分页是渲染时按纸张宽度算出来的，文件里不存。
+    所以 docx 的 `chunks.page_no` 一律为空，这不是缺陷，是格式本身如此。
+    """
+    return render_text(_docx_blocks(Path(path)))
+
+
+# ---------------------------------------------------------------- Excel
 
 def _cell_text(value: object) -> str:
     """单元格值转文本。空白返回空串，整数别带 .0。"""
@@ -202,21 +258,31 @@ def _sheet_to_text(ws_value: Worksheet, ws_formula: Worksheet) -> str:
     return "\n".join(lines)
 
 
-def _workbook_blocks(path: Path) -> list[str]:
-    """一本工作簿的块列表，一个非空 sheet 一块，块首标 sheet 名。
+def _xlsx_blocks(p: Path) -> list[Block]:
+    """一本工作簿的块列表，一个非空 sheet 一块。
 
-    sheet 名要留下：企业 Excel 常年是多页的（汇总/明细/参数），切片里
-    不知道出处就没法回答"这个数在哪张表里"。
+    sheet 名留在 `Block.sheet` 里：企业 Excel 常年是多页的（汇总/明细/参数），
+    切片里不知道出处就没法回答"这个数在哪张表里"。
     """
-    wb_values = load_workbook(str(path), data_only=True)
+    if not p.is_file():
+        raise ParseError(f"文件不存在: {p}")
+
     try:
-        wb_formulas = load_workbook(str(path), data_only=False)
+        wb_values = load_workbook(str(p), data_only=True)
+    except Exception as exc:  # 不是 zip / 不是 OOXML / 加密，全在这里
+        raise ParseError(f"不是可读的 .xlsx: {p.name} ({type(exc).__name__})") from exc
+
+    try:
         try:
-            blocks: list[str] = []
+            wb_formulas = load_workbook(str(p), data_only=False)
+        except Exception as exc:
+            raise ParseError(f"不是可读的 .xlsx: {p.name} ({type(exc).__name__})") from exc
+        try:
+            blocks: list[Block] = []
             for ws_value, ws_formula in zip(wb_values.worksheets, wb_formulas.worksheets):
                 text = _sheet_to_text(ws_value, ws_formula)
                 if text:
-                    blocks.append(f"[sheet: {ws_value.title}]\n{text}")
+                    blocks.append(Block(text=text, kind="sheet", sheet=ws_value.title))
             return blocks
         finally:
             wb_formulas.close()
@@ -230,38 +296,76 @@ def parse_xlsx(path: str | Path) -> str:
     检索要的是"钢筋单价 4800"，不是"=VLOOKUP(...)"，所以算出过的值优先；
     只有值缺失的那一格才退到公式原文。取值顺序在 `_resolved_value` 里。
     """
-    p = Path(path)
+    return render_text(_xlsx_blocks(Path(path)))
+
+
+# ---------------------------------------------------------------- 纯文本
+
+_TEXT_ENCODINGS = ("utf-8-sig", "gb18030")
+
+
+def _text_blocks(p: Path) -> list[Block]:
+    """纯文本 / markdown：空行分段，一段一块。
+
+    gb18030 兜底是因为 Windows 上的记事本和很多导出脚本默认还是 GBK；
+    utf-8-sig 先试是因为 Excel 导出的 csv/txt 常带 BOM。
+    """
     if not p.is_file():
         raise ParseError(f"文件不存在: {p}")
 
-    try:
-        blocks = _workbook_blocks(p)
-    except Exception as exc:  # 不是 zip / 不是 OOXML / 加密，全在这里
-        raise ParseError(f"不是可读的 .xlsx: {p.name} ({type(exc).__name__})") from exc
+    raw = p.read_bytes()
+    for encoding in _TEXT_ENCODINGS:
+        try:
+            text = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:  # pragma: no cover - 两种编码都解不开的概率极低
+        raise ParseError(f"认不出文本编码: {p.name}")
 
-    return "\n\n".join(blocks).strip()
+    # Windows 上 write_text 会把 \n 写成 \r\n；统一成 \n 再分段
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    blocks: list[Block] = []
+    for piece in re.split(r"\n[ \t]*\n", text):
+        body = piece.strip()
+        if body:
+            blocks.append(Block(text=body, kind="paragraph"))
+    return blocks
 
 
-_PARSERS = {
-    ".pdf": parse_pdf,
-    ".docx": parse_docx,
-    ".xlsx": parse_xlsx,
+# ---------------------------------------------------------------- 分派
+
+_BLOCKERS: dict[str, Callable[[Path], list[Block]]] = {
+    ".pdf": _pdf_blocks,
+    ".docx": _docx_blocks,
+    ".xlsx": _xlsx_blocks,
+    ".txt": _text_blocks,
+    ".md": _text_blocks,
 }
 
 # 给 CLI 和上传链用的公开清单：哪些扩展名能进来
-SUPPORTED_SUFFIXES = frozenset(_PARSERS)
+SUPPORTED_SUFFIXES = frozenset(_BLOCKERS)
+
+
+def _unsupported(p: Path) -> ParseError:
+    suffix = p.suffix.lower()
+    hint = ""
+    if suffix == ".doc":
+        hint = "；老 .doc 格式先在 Word 里另存为 .docx"
+    elif suffix == ".xls":
+        hint = "；老 .xls 格式先另存为 .xlsx"
+    return ParseError(f"不支持的格式: {suffix or '(无扩展名)'}（{p.name}）{hint}")
+
+
+def parse_blocks(path: str | Path) -> list[Block]:
+    """按扩展名分派，返回带结构的块列表。切片器从这里进。"""
+    p = Path(path)
+    blocker = _BLOCKERS.get(p.suffix.lower())
+    if blocker is None:
+        raise _unsupported(p)
+    return blocker(p)
 
 
 def parse(path: str | Path) -> str:
-    """按扩展名分派。上传链只调这一个入口，格式分支集中在一处。"""
-    p = Path(path)
-    suffix = p.suffix.lower()
-    parser = _PARSERS.get(suffix)
-    if parser is None:
-        hint = ""
-        if suffix == ".doc":
-            hint = "；老 .doc 格式先在 Word 里另存为 .docx"
-        elif suffix == ".xls":
-            hint = "；老 .xls 格式先另存为 .xlsx"
-        raise ParseError(f"不支持的格式: {suffix or '(无扩展名)'}（{p.name}）{hint}")
-    return parser(p)
+    """整份文件的纯文本。上传链落库预览、日志、老调用方都走这里。"""
+    return render_text(parse_blocks(path))
