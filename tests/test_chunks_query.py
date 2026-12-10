@@ -111,3 +111,23 @@ def test_http_delete_removes_chunks(repo, docs):
             cur.execute("select count(*) from chunks where document_id = %s", (target,))
             assert cur.fetchone()[0] == 0
     assert target not in {r["id"] for r in repo.document_stats(200)}
+
+
+def test_replace_chunks_writes_status_and_overwrites_previous(repo):
+    """重切一次不能撞 unique(document_id, chunk_index)：先删后插。"""
+    doc = repo.create(f"replace-{uuid.uuid4().hex[:8]}.txt", 100)
+    try:
+        first = [
+            {"chunk_index": 0, "content": "甲" * 10, "char_count": 10, "page_no": 1},
+            {"chunk_index": 1, "content": "乙" * 20, "char_count": 20, "page_no": None},
+        ]
+        repo.replace_chunks(doc["id"], "chunked", first)
+        assert repo.chunks_of(doc["id"]) == first
+        assert repo.get(doc["id"])["status"] == "chunked"
+
+        # 再切一遍：旧切片清空，不报唯一约束冲突
+        repo.replace_chunks(doc["id"], "no_text", [])
+        assert repo.chunks_of(doc["id"]) == []
+        assert repo.get(doc["id"])["status"] == "no_text"
+    finally:
+        repo.delete(doc["id"])

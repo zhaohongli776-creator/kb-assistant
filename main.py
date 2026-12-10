@@ -1,4 +1,4 @@
-"""知识库助手 · M1 后端骨架。
+"""知识库助手 · 知识层（M1 后端 + W3 解析切片）。
 
 跑起来：
     pip install -r requirements.txt
@@ -9,10 +9,13 @@
 接口：
     GET    /health              健康检查（含数据库连通性）
     POST   /documents           登记一份文档元数据（201；重名 409；参数错 422）
-    POST   /documents/upload    上传文件本体（multipart；落盘 + 登记；超 50MB 413）
+    POST   /documents/upload    上传文件本体（multipart；落盘 + 登记 + 解析切片；超 50MB 413）
     GET    /documents           列出文档（默认 50 条）
     GET    /documents/{id}      取一份（404）
-    DELETE /documents/{id}      删除（404；连带删磁盘文件）
+    DELETE /documents/{id}      删除（404；连带删磁盘文件与切片）
+
+上传后的状态：pending（只登记元数据）→ chunked（切片已入库）/ no_text（扫描件等抽不出文本）。
+解析失败（文件损坏、扩展名对不上）回滚整次上传：库行与磁盘文件一起删，返回 422 `parse_failed`。
 """
 from __future__ import annotations
 
@@ -25,8 +28,11 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, File, UploadFile, status
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
+import chunk
 import errors
+import parsers
 from models import DocumentIn, DocumentOut, HealthOut
 from repo import DocRepo, DuplicateFilename, InMemoryRepo, PgRepo
 
@@ -89,9 +95,10 @@ def swagger_ui() -> HTMLResponse:
     )
 
 # 上传约束：与 models.DocumentIn 的校验保持一致，这里是拿文件时再挡一次。
-ALLOWED_EXT = (".pdf", ".docx", ".txt", ".md")
+# 白名单从解析层来，能上传的格式 = 解析器支持的格式，不维护第二份。
+ALLOWED_EXT = tuple(sorted(parsers.SUPPORTED_SUFFIXES))
 MAX_BYTES = 50 * 1024 * 1024
-CHUNK = 1 << 20  # 1MB 一片，50MB 也不进内存
+UPLOAD_READ_BYTES = 1 << 20  # 1MB 一片，50MB 也不进内存
 
 
 def upload_dir() -> Path:
@@ -168,10 +175,10 @@ def create_document(payload: DocumentIn, repo: DocRepo = Depends(get_repo)) -> D
 async def upload_document(
     file: UploadFile = File(...), repo: DocRepo = Depends(get_repo)
 ) -> DocumentOut:
-    """收文件本体：先落盘临时名，再写库，最后改名成 `{uuid}_{原名}`。
+    """收文件本体：落盘临时名 → 改正式名 → 写库 → 解析切片。
 
     顺序是刻意的——库里一旦有记录，盘上文件必然已在；反过来（先写库后落盘）
-    会出现指向空文件的记录，那是脏数据。
+    会出现指向空文件的记录，那是脏数据。解析放在最后，失败时把库行与文件一起回滚。
     """
     root = upload_dir()
     name = _safe_filename(file.filename)
@@ -184,11 +191,11 @@ async def upload_document(
     size = 0
     try:
         with tmp.open("wb") as fh:
-            while chunk := await file.read(CHUNK):
-                size += len(chunk)
+            while data := await file.read(UPLOAD_READ_BYTES):
+                size += len(data)
                 if size > MAX_BYTES:
                     raise errors.PayloadTooLarge("文件超过 50MB 上限")
-                fh.write(chunk)
+                fh.write(data)
     except BaseException:
         tmp.unlink(missing_ok=True)     # 超限/中断都不留半截文件
         raise
@@ -208,6 +215,26 @@ async def upload_document(
     except BaseException:
         final.unlink(missing_ok=True)
         raise
+
+    # 解析 + 切片。放在 create 之后：库一有行，磁盘上就必有文件。
+    # 解析失败则把这一行和文件一起回滚，不留"库里有、文件坏了"的半截状态。
+    # 解析是 CPU 活（大 PDF 能到秒级），扔进线程池，别堵事件循环。
+    try:
+        blocks = await run_in_threadpool(parsers.parse_blocks, final)
+        chunks = chunk.chunk_blocks(blocks)
+    except BaseException as exc:
+        repo.delete(row["id"])
+        final.unlink(missing_ok=True)
+        if isinstance(exc, parsers.ParseError):
+            raise errors.UnprocessableEntity(
+                f"文件解析失败: {exc}", code="parse_failed"
+            ) from exc
+        raise
+
+    rows = [c.as_dict() for c in chunks]
+    doc_status = "chunked" if rows else "no_text"
+    repo.replace_chunks(row["id"], doc_status, rows)
+    row["status"] = doc_status
     return DocumentOut(**row)
 
 

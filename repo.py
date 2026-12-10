@@ -18,6 +18,8 @@ class DocRepo(Protocol):
     def list(self, limit: int = 50) -> list[dict]: ...
     def get(self, doc_id: int) -> dict | None: ...
     def delete(self, doc_id: int) -> bool: ...
+    def replace_chunks(self, doc_id: int, status: str, chunks: list[dict]) -> None: ...
+    def chunks_of(self, doc_id: int) -> list[dict]: ...
 
 
 class InMemoryRepo:
@@ -25,6 +27,7 @@ class InMemoryRepo:
 
     def __init__(self) -> None:
         self._rows: dict[int, dict] = {}
+        self._chunks: dict[int, list[dict]] = {}
         self._next_id = 1
         self._names: set[str] = set()
 
@@ -54,8 +57,21 @@ class InMemoryRepo:
         row = self._rows.pop(doc_id, None)
         if row is None:
             return False
+        self._chunks.pop(doc_id, None)
         self._names.discard(row["filename"])
         return True
+
+    # 内存实现也要有切片，否则上传链的测试只能测到"接口返回 201"，
+    # 测不到"切片真的写进去了"——那正是 W3 要验的东西。
+    def replace_chunks(self, doc_id: int, status: str, chunks: list[dict]) -> None:
+        row = self._rows.get(doc_id)
+        if row is None:
+            raise KeyError(f"文档不存在: {doc_id}")
+        row["status"] = status
+        self._chunks[doc_id] = [dict(chunk) for chunk in chunks]
+
+    def chunks_of(self, doc_id: int) -> list[dict]:
+        return [dict(chunk) for chunk in self._chunks.get(doc_id, [])]
 
 
 class PgRepo:
@@ -134,6 +150,55 @@ class PgRepo:
     def delete(self, doc_id: int) -> bool:
         r = self._run("delete from documents where id = %s returning id", (doc_id,), fetch="one")
         return r is not None
+
+    # ---- W3/D4：切片写入 ----
+
+    def replace_chunks(self, doc_id: int, status: str, chunks: list[dict]) -> None:
+        """整份文档的切片与状态一次写完：删旧 → 插新 → 改 status，同一个事务。
+
+        为什么先删后插：切片策略每调一次就要重切一遍，只插会撞
+        `unique (document_id, chunk_index)`。也不能"只在没有切片时插"，
+        那样策略改了永远不生效。删除范围限定在这一份文档，碰不到别人。
+        """
+        with closing(self._connect()) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("delete from chunks where document_id = %s", (doc_id,))
+                    if chunks:
+                        cur.executemany(
+                            "insert into chunks"
+                            " (document_id, chunk_index, content, char_count, page_no)"
+                            " values (%s, %s, %s, %s, %s)",
+                            [
+                                (
+                                    doc_id,
+                                    c["chunk_index"],
+                                    c["content"],
+                                    c["char_count"],
+                                    c.get("page_no"),
+                                )
+                                for c in chunks
+                            ],
+                        )
+                    cur.execute(
+                        "update documents set status = %s where id = %s", (status, doc_id)
+                    )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
+    def chunks_of(self, doc_id: int) -> list[dict]:
+        rows = self._run(
+            "select chunk_index, content, char_count, page_no from chunks"
+            " where document_id = %s order by chunk_index",
+            (doc_id,),
+            fetch="all",
+        )
+        return [
+            {"chunk_index": r[0], "content": r[1], "char_count": r[2], "page_no": r[3]}
+            for r in rows or []
+        ]
 
     # ---- W2/D4：切片聚合查询（只读，不进 InMemoryRepo：内存实现没有切片概念）----
     #

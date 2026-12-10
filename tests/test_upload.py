@@ -13,6 +13,7 @@ import main
 from repo import InMemoryRepo
 
 PDF = b"%PDF-1.4 hello"
+TEXT = b"policy text"
 
 
 @pytest.fixture()
@@ -34,14 +35,14 @@ def files_in(root):
 
 
 def test_upload_saves_bytes_and_row(env):
-    r = env.post("/documents/upload", files={"file": ("policy.pdf", PDF, "application/pdf")})
+    r = env.post("/documents/upload", files={"file": ("policy.txt", TEXT, "text/plain")})
     assert r.status_code == 201
     body = r.json()
-    assert body["filename"] == "policy.pdf"
-    assert body["size_bytes"] == len(PDF)
-    assert body["stored_path"].endswith("_policy.pdf")
+    assert body["filename"] == "policy.txt"
+    assert body["size_bytes"] == len(TEXT)
+    assert body["stored_path"].endswith("_policy.txt")
     saved = env.upload_root / body["stored_path"]
-    assert saved.read_bytes() == PDF
+    assert saved.read_bytes() == TEXT
     # 临时 .part 必须清干净
     assert not [n for n in files_in(env.upload_root) if n.endswith(".part")]
     # 库里确实记了这条
@@ -99,7 +100,7 @@ def test_path_traversal_filename_is_flattened(env):
 
 def test_delete_removes_file_from_disk(env):
     body = env.post(
-        "/documents/upload", files={"file": ("gone.pdf", PDF, "application/pdf")}
+        "/documents/upload", files={"file": ("gone.txt", TEXT, "text/plain")}
     ).json()
     path = env.upload_root / body["stored_path"]
     assert path.exists()

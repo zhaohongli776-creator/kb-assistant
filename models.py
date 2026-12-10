@@ -5,9 +5,15 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
+from parsers import SUPPORTED_SUFFIXES
+
+# 扩展名白名单只有一个来源：解析层支持的格式。两边各写一份的话，
+# 迟早出现"能上传但解析不了"或者反过来的情况。
+_SUFFIX_PATTERN = r"\.(" + "|".join(sorted(s.lstrip(".") for s in SUPPORTED_SUFFIXES)) + r")$"
+
 
 class DocumentIn(BaseModel):
-    filename: str = Field(min_length=1, max_length=255, pattern=r"\.(pdf|docx|txt|md)$")
+    filename: str = Field(min_length=1, max_length=255, pattern=_SUFFIX_PATTERN)
     size_bytes: int = Field(ge=0, le=50 * 1024 * 1024, description="文件大小，上限 50MB")
 
 
