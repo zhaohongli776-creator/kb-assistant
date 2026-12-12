@@ -108,6 +108,10 @@ python scripts/seed_demo.py --clear    # 清掉演示数据，不留痕
 
 SQL 全文在 [sql/reports.sql](sql/reports.sql)，用 psql / DBeaver 打开就能跑；`reports.py` 只负责读文件、跑、打印成表。改查询改那个文件，别在 Python 里拼字符串——测试守的也是那个文件。
 
+## 演示
+
+每周交付门禁要一段 60 秒录屏。分镜、录制前清场、预期输出、重录与常见故障写在 [DEMO.md](DEMO.md)；`scripts/demo_prep.py` 负责重录前删同名的库行与磁盘文件（文件名全库唯一，不清必撞 409）。
+
 ## 项目结构
 
 ```
@@ -122,7 +126,8 @@ reports.py             报表查询的装载与终端排版（SQL 不在代码�
 sql/reports.sql        三条报表查询正文，任何 SQL 客户端都能直接打开跑
 scripts/pg.ps1         Windows 解压版 PostgreSQL 启停
 scripts/seed_demo.py   给报表造 20 条演示数据，随时可清
-scripts/peek.py        切片层三个带参数查询的终端视图，附 demo 数据开关
+scripts/peek.py        切片层三个带参数查询的终端视图；给文件名再看该文档的切片明细，附 demo 数据开关
+scripts/demo_prep.py   录制前重置演示文档：删同名库行与磁盘文件，支持反复重录
 scripts/parse.py       拿真文件手工验解析与切片：字数、块数、前 N 字，`--chunks` 看片数与长度分布
 static/swagger/        Swagger UI 静态资源，/docs 自托管用，不依赖外网
 tests/                 接口、上传落盘与解析切片、仓库层、真库约束、报表查询、切片聚合、解析、切片
