@@ -1,10 +1,12 @@
 """切片层侦察：把 W2 的三个聚合查询打成人能看的样子。
 
     python scripts/peek.py             # 全库：文档切片数、首片预览、长度分布
+    python scripts/peek.py w3-demo.docx  # 全库概览 + 这份文档的切片明细
     python scripts/peek.py --seed      # 造一份三片的演示文档（同名先删，可重复跑）
     python scripts/peek.py --clean     # 删掉演示文档
 
 W3 写切片器之前，先有这份输出当基线；改一次策略就跑一次，看分布往哪挪。
+W3 交付后它也是演示素材：片数、长度分布、每片开头一眼看完。
 """
 from __future__ import annotations
 
@@ -82,8 +84,24 @@ def show() -> None:
         print(f"  {b['bucket']:>10}: {b['chunks']:>4} 片 / {b['chars']:>8} 字")
 
 
+def show_document(filename: str) -> None:
+    """一份文档的切片明细。演示和排查都靠它：片数、页码、长度、每片开头。"""
+    repo = PgRepo()
+    doc = next((row for row in repo.list(200) if row["filename"] == filename), None)
+    if doc is None:
+        print(f"\n[4] 找不到文档：{filename}（先上传）")
+        return
+    chunks = repo.chunks_of(doc["id"])
+    print(f"\n[4] {filename}：{len(chunks)} 片（状态 {doc['status']}）")
+    for c in chunks:
+        # 换行换成可见符号：表格片第一行是表头，切片边界一眼能看出来
+        head = c["content"].replace("\n", " ⏎ ")[:46]
+        print(f"  #{c['chunk_index']:>3}  page={str(c['page_no']):>4}  {c['char_count']:>4} 字  {head}")
+
+
 if __name__ == "__main__":
-    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    raw = sys.argv[1:]
+    arg = raw[0] if raw else ""
     if arg == "--seed":
         seed()
         show()
@@ -91,3 +109,5 @@ if __name__ == "__main__":
         clean()
     else:
         show()
+        if arg:
+            show_document(arg)
